@@ -408,14 +408,27 @@
       };
       const mc = getMapContainer();
       const mapRect = mc && typeof mc.getBoundingClientRect === 'function' ? mc.getBoundingClientRect() : null;
+      const computedZoom = typeof win.getComputedStyle === 'function'
+        ? Number.parseFloat(win.getComputedStyle(host).zoom) : 1;
+      const zoom = Number.isFinite(computedZoom) && computedZoom > 0 ? computedZoom : 1;
+      if (panelEl) panelEl.style.maxWidth = `${Math.max(1, (viewport.width - PANEL_MARGIN * 2) / zoom)}px`;
+      const obstacles = collectObstacles();
+      const widthRect = host.getBoundingClientRect();
+      const anchor = computePanelPlacement(viewport, mapRect, obstacles, {
+        width: widthRect.width || 268 * zoom, height: 40
+      });
+      if (panelEl) {
+        panelEl.style.maxHeight = `${Math.max(40, (viewport.height - anchor.top - PANEL_MARGIN) / zoom)}px`;
+        panelEl.style.overflowY = 'auto';
+      }
       const panelRect = host && typeof host.getBoundingClientRect === 'function' ? host.getBoundingClientRect() : null;
       const panelSize = {
         width: (panelRect && panelRect.width > 0) ? panelRect.width : 268,
         height: (panelRect && panelRect.height > 0) ? panelRect.height : (collapsed ? 86 : 280)
       };
-      const pos = computePanelPlacement(viewport, mapRect, collectObstacles(), panelSize);
-      host.style.left = `${pos.left}px`;
-      host.style.top = `${pos.top}px`;
+      const pos = computePanelPlacement(viewport, mapRect, obstacles, panelSize);
+      host.style.left = `${pos.left / zoom}px`;
+      host.style.top = `${pos.top / zoom}px`;
       host.style.right = 'auto';
     }
 
