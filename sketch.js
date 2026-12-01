@@ -2,83 +2,852 @@
   'use strict';
   if (window.__twMapSketch) return;
   window.__twMapSketch = true;
-  const host = document.createElement('div');
-  host.style.cssText = 'position:fixed;right:12px;top:12px;z-index:2147483647';
-  const shadow = host.attachShadow({mode: 'closed'});
-  shadow.innerHTML = `<style>
-    .panel{font:14px system-ui;background:#202831;color:white;padding:10px;border-radius:8px;box-shadow:0 2px 8px #0008;max-width:270px}
-    button{margin:3px;padding:6px;cursor:pointer} p{margin:5px 3px;line-height:1.4}
-  </style><div class="panel"><b>Map Sketch (試作)</b><p class="status">地図を待機中</p><button class="toggle" disabled>描画開始</button><button class="undo" disabled>最後の線を消す</button><button class="clear" disabled>全消去</button></div>`;
-  document.documentElement.append(host);
-  const status = shadow.querySelector('.status');
-  const toggle = shadow.querySelector('.toggle');
-  const undo = shadow.querySelector('.undo');
-  const clear = shadow.querySelector('.clear');
-  let map, canvas, svg, lines = [], current = null, drawing = false, marked = false;
-  const ns = 'http://www.w3.org/2000/svg';
+
+  const mods = window.__twMapSketchModules || {};
+  const geom = mods.geometry;
+  const uiMod = mods.ui;
+  if (!geom || !uiMod) {
+    throw new Error('Map Sketch modules (geometry.js / ui.js) must be loaded before sketch.js');
+  }
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const MAX_UNDO = 50;
+  const MAP_HANDLER_NAMES = ['dragPan', 'dragRotate', 'boxZoom', 'doubleClickZoom'];
+  const INTERCEPT_EVENTS = [
+    'pointerdown', 'pointermove', 'pointerup',
+    'mousedown', 'mousemove', 'mouseup',
+    'click', 'dblclick', 'contextmenu', 'auxclick',
+    'touchstart', 'touchmove', 'touchend'
+  ];
+
+  const panel = uiMod.createPanel(document, window);
+  const { els } = panel;
+
+  const idGen = geom.createIdGenerator('s');
+  let map = null;
+  let canvas = null;
+  let mapContainer = null;
+  let svg = null;
+
+  let ready = false;
+  let editing = false;
+  let marked = false;
+  let tool = 'freehand';
+  let currentColour = geom.DEFAULT_COLOUR;
+  let currentWidthPx = geom.DEFAULT_WIDTH_PX;
+  let eraserRadiusPx = 14;
+
+  let strokes = [];
+  let undoStack = [];
+
+  // Exclusive interaction state: 'none' | 'drawing' | 'erasing' | 'panning'
+  let interaction = 'none';
+  let activePointerId = null;
+  let activeStroke = null;
+  let pendingUndoBase = null;
+  let eraseChanged = false;
+  let eraserLastScreen = null;
+  let eraserHoverScreen = null;
+  let panLastScreen = null;
+
+  // Multi-point drawing state (polyline / curve)
+  let multiPoints = [];
+  let multiHoverGeo = null;
+
+  // Same-colour path erase preview state
+  let previewPathIds = [];
+
+  // Saved map handler states before entering editing mode
+  let savedHandlers = null;
+  let captureBound = false;
+  const handledEvents = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+  function setStatus(text) {
+    if (els.status) els.status.textContent = text;
+  }
+
+  function syncUi() {
+    panel.syncState({
+      ready,
+      editing,
+      tool,
+      colour: currentColour,
+      widthPx: currentWidthPx,
+      eraserRadiusPx,
+      canUndo: undoStack.length > 0,
+      hasStrokes: strokes.length > 0,
+      multiPointCount: multiPoints.length,
+      pathPreviewCount: previewPathIds.length
+    });
+  }
+
+  function pushUndo(snapshot) {
+    if (!snapshot) return;
+    undoStack.push(snapshot);
+    if (undoStack.length > MAX_UNDO) {
+      undoStack.shift();
+    }
+  }
+
+  function screenPoint(e) {
+    const rect = canvas.getBoundingClientRect();
+    return [e.clientX - rect.left, e.clientY - rect.top];
+  }
+
+  function geoPointFromScreen(scr) {
+    const ll = map.unproject(scr);
+    return [ll.lng, ll.lat];
+  }
+
+  function geoPoint(e) {
+    return geoPointFromScreen(screenPoint(e));
+  }
+
+  function releaseCaptureSafe(pointerId) {
+    if (!svg || pointerId === null || pointerId === undefined) return;
+    try {
+      if (typeof svg.hasPointerCapture === 'function' && svg.hasPointerCapture(pointerId)) {
+        svg.releasePointerCapture(pointerId);
+      }
+    } catch (_) {}
+  }
+
+  function setCaptureSafe(pointerId) {
+    if (!svg || pointerId === null || pointerId === undefined) return;
+    try {
+      if (typeof svg.setPointerCapture === 'function') {
+        svg.setPointerCapture(pointerId);
+      }
+    } catch (_) {}
+  }
+
+  function buildMultiGeometry(geoPts, mode) {
+    if (mode !== 'curve' || geoPts.length <= 2) {
+      return geoPts.map(geom.clonePoint);
+    }
+    const screenPts = geoPts.map(p => {
+      const q = map.project(p);
+      return [q.x, q.y];
+    });
+    const sampledScreen = geom.sampleCatmullRom(screenPts, 12);
+    return sampledScreen.map(pt => {
+      const ll = map.unproject(pt);
+      return [ll.lng, ll.lat];
+    });
+  }
+
   function render() {
     if (!map || !svg) return;
     svg.replaceChildren();
-    for (const line of lines) {
-      if (!line.length) continue;
-      const path = document.createElementNS(ns, 'polyline');
-      path.setAttribute('points', line.map(p => { const q = map.project(p); return `${q.x},${q.y}`; }).join(' '));
-      path.setAttribute('fill', 'none'); path.setAttribute('stroke', '#ff5349');
-      path.setAttribute('stroke-width', '4'); path.setAttribute('stroke-linecap', 'round'); path.setAttribute('stroke-linejoin', 'round');
+    const previewSet = new Set(previewPathIds);
+
+    for (const stroke of strokes) {
+      if (!stroke.geometry || stroke.geometry.length < 2) continue;
+      const ptsAttr = stroke.geometry.map(p => {
+        const q = map.project(p);
+        return `${q.x},${q.y}`;
+      }).join(' ');
+
+      if (previewSet.has(stroke.id)) {
+        const halo = document.createElementNS(SVG_NS, 'polyline');
+        halo.setAttribute('data-role', 'path-highlight');
+        halo.setAttribute('data-stroke-id', stroke.id);
+        halo.setAttribute('points', ptsAttr);
+        halo.setAttribute('fill', 'none');
+        halo.setAttribute('stroke', '#ffffff');
+        halo.setAttribute('stroke-opacity', '0.85');
+        halo.setAttribute('stroke-width', String(stroke.widthPx + 6));
+        halo.setAttribute('stroke-linecap', 'round');
+        halo.setAttribute('stroke-linejoin', 'round');
+        halo.setAttribute('stroke-dasharray', '6 4');
+        svg.append(halo);
+      }
+
+      const path = document.createElementNS(SVG_NS, 'polyline');
+      path.setAttribute('data-stroke-id', stroke.id);
+      path.setAttribute('points', ptsAttr);
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', stroke.colour);
+      path.setAttribute('stroke-width', String(stroke.widthPx));
+      path.setAttribute('stroke-linecap', 'round');
+      path.setAttribute('stroke-linejoin', 'round');
       svg.append(path);
     }
-  }
-  function point(e) {
-    const rect = canvas.getBoundingClientRect();
-    const ll = map.unproject([e.clientX - rect.left, e.clientY - rect.top]);
-    return [ll.lng, ll.lat];
-  }
-  function end(e) {
-    if (!current) return;
-    if (e && svg.hasPointerCapture(e.pointerId)) svg.releasePointerCapture(e.pointerId);
-    if (current.length < 2) lines.pop();
-    current = null; render();
-  }
-  function setDrawing(enabled) {
-    drawing = enabled; end(); svg.style.pointerEvents = enabled ? 'auto' : 'none';
-    toggle.textContent = enabled ? '描画終了' : '描画開始';
-    status.textContent = enabled ? '地図をドラッグして描画。終了後は地図操作に戻る。' : '描画はこのタブを閉じると消える。';
-  }
-  toggle.addEventListener('click', () => {
-    if (!drawing && !marked) {
-      if (!window.trainsworld || typeof window.trainsworld.markModded !== 'function') {
-        status.textContent = 'MOD登録APIがないため開始できない。'; return;
-      }
-      if (!confirm('このMODを使うとゲームのセーブにMOD使用が記録され、ランキング対象外になる可能性がある。実験用の別セーブを開いている場合のみ続行する。')) return;
-      window.trainsworld.markModded('Map Sketch'); marked = true;
+
+    // Active freehand stroke preview
+    if (activeStroke && activeStroke.geometry.length >= 2) {
+      const ptsAttr = activeStroke.geometry.map(p => {
+        const q = map.project(p);
+        return `${q.x},${q.y}`;
+      }).join(' ');
+      const path = document.createElementNS(SVG_NS, 'polyline');
+      path.setAttribute('data-role', 'active-stroke');
+      path.setAttribute('points', ptsAttr);
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', activeStroke.colour);
+      path.setAttribute('stroke-width', String(activeStroke.widthPx));
+      path.setAttribute('stroke-linecap', 'round');
+      path.setAttribute('stroke-linejoin', 'round');
+      svg.append(path);
     }
-    setDrawing(!drawing);
-  });
-  undo.addEventListener('click', () => { end(); lines.pop(); render(); });
-  clear.addEventListener('click', () => { end(); if (lines.length && confirm('描画した線をすべて消す？')) { lines = []; render(); } });
-  function attach() {
-    const candidate = window.tw && window.tw.map;
-    if (!candidate || typeof candidate.project !== 'function' || typeof candidate.unproject !== 'function') return false;
-    map = candidate; canvas = map.getCanvas();
-    const container = map.getCanvasContainer();
-    svg = document.createElementNS(ns, 'svg');
-    svg.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;z-index:10;pointer-events:none;touch-action:none';
-    svg.style.pointerEvents = 'none';
-    container.append(svg);
-    svg.addEventListener('pointerdown', e => { if (!drawing || e.button !== 0) return; e.preventDefault(); e.stopPropagation(); current = [point(e)]; lines.push(current); svg.setPointerCapture(e.pointerId); });
-    svg.addEventListener('pointermove', e => { if (!current) return; e.preventDefault(); e.stopPropagation(); current.push(point(e)); render(); });
-    svg.addEventListener('pointerup', e => { e.preventDefault(); e.stopPropagation(); end(e); });
-    svg.addEventListener('pointercancel', end);
-    for (const event of ['move', 'resize']) map.on(event, render);
-    toggle.disabled = undo.disabled = clear.disabled = false;
-    status.textContent = '描画はこのタブを閉じると消える。';
+
+    // Multi-point preview (polyline / curve)
+    if (editing && (tool === 'polyline' || tool === 'curve') && multiPoints.length > 0) {
+      const previewGeo = multiHoverGeo && interaction !== 'panning'
+        ? [...multiPoints, multiHoverGeo]
+        : multiPoints;
+      if (previewGeo.length >= 2) {
+        const renderedGeo = buildMultiGeometry(previewGeo, tool);
+        const ptsAttr = renderedGeo.map(p => {
+          const q = map.project(p);
+          return `${q.x},${q.y}`;
+        }).join(' ');
+        const previewLine = document.createElementNS(SVG_NS, 'polyline');
+        previewLine.setAttribute('data-role', 'multi-preview');
+        previewLine.setAttribute('points', ptsAttr);
+        previewLine.setAttribute('fill', 'none');
+        previewLine.setAttribute('stroke', currentColour);
+        previewLine.setAttribute('stroke-width', String(currentWidthPx));
+        previewLine.setAttribute('stroke-opacity', '0.75');
+        previewLine.setAttribute('stroke-dasharray', '6 4');
+        previewLine.setAttribute('stroke-linecap', 'round');
+        previewLine.setAttribute('stroke-linejoin', 'round');
+        svg.append(previewLine);
+      }
+      for (const pt of multiPoints) {
+        const q = map.project(pt);
+        const dot = document.createElementNS(SVG_NS, 'circle');
+        dot.setAttribute('data-role', 'multi-point');
+        dot.setAttribute('cx', String(q.x));
+        dot.setAttribute('cy', String(q.y));
+        dot.setAttribute('r', String(Math.max(4, currentWidthPx * 0.6)));
+        dot.setAttribute('fill', currentColour);
+        dot.setAttribute('stroke', '#ffffff');
+        dot.setAttribute('stroke-width', '1.5');
+        svg.append(dot);
+      }
+    }
+
+    // Eraser cursor ring
+    if (editing && tool === 'eraser' && eraserHoverScreen && interaction !== 'panning') {
+      const ring = document.createElementNS(SVG_NS, 'circle');
+      ring.setAttribute('data-role', 'eraser-cursor');
+      ring.setAttribute('cx', String(eraserHoverScreen[0]));
+      ring.setAttribute('cy', String(eraserHoverScreen[1]));
+      ring.setAttribute('r', String(eraserRadiusPx));
+      ring.setAttribute('fill', 'none');
+      ring.setAttribute('stroke', '#ffffff');
+      ring.setAttribute('stroke-width', '2');
+      ring.setAttribute('stroke-dasharray', '4 3');
+      svg.append(ring);
+    }
+  }
+
+  function finishActiveInteraction(e) {
+    const pid = e && e.pointerId !== undefined ? e.pointerId : activePointerId;
+    if (interaction === 'drawing') {
+      releaseCaptureSafe(pid);
+      if (activeStroke && activeStroke.geometry.length >= 2) {
+        pushUndo(pendingUndoBase);
+        strokes.push(activeStroke);
+      }
+      activeStroke = null;
+      pendingUndoBase = null;
+      interaction = 'none';
+      activePointerId = null;
+      render();
+      syncUi();
+      return;
+    }
+    if (interaction === 'erasing') {
+      releaseCaptureSafe(pid);
+      if (eraseChanged && pendingUndoBase) {
+        pushUndo(pendingUndoBase);
+      }
+      pendingUndoBase = null;
+      eraseChanged = false;
+      eraserLastScreen = null;
+      interaction = 'none';
+      activePointerId = null;
+      render();
+      syncUi();
+      return;
+    }
+    if (interaction === 'panning') {
+      releaseCaptureSafe(pid);
+      panLastScreen = null;
+      interaction = 'none';
+      activePointerId = null;
+      render();
+      return;
+    }
+  }
+
+  function commitMultiPoint() {
+    if (multiPoints.length < 2) return false;
+    const base = geom.cloneStrokes(strokes);
+    const geometry = buildMultiGeometry(multiPoints, tool);
+    const mpp = geom.computeMetersPerPixel(map, multiPoints[0]);
+    const stroke = geom.createStroke(idGen, {
+      colour: currentColour,
+      widthPx: currentWidthPx,
+      metersPerPixel: mpp,
+      geometry,
+      kind: tool === 'curve' ? 'curve' : 'polyline'
+    });
+    pushUndo(base);
+    strokes.push(stroke);
+    multiPoints = [];
+    multiHoverGeo = null;
+    render();
+    syncUi();
     return true;
   }
+
+  function undoMultiPoint() {
+    if (!multiPoints.length) return;
+    multiPoints.pop();
+    if (!multiPoints.length) multiHoverGeo = null;
+    render();
+    syncUi();
+  }
+
+  function cancelMultiPoint() {
+    if (!multiPoints.length && !multiHoverGeo) return;
+    multiPoints = [];
+    multiHoverGeo = null;
+    render();
+    syncUi();
+  }
+
+  function clearPathPreview() {
+    if (!previewPathIds.length) return;
+    previewPathIds = [];
+    render();
+    syncUi();
+  }
+
+  function applyPathErase() {
+    if (!previewPathIds.length) return false;
+    const idSet = new Set(previewPathIds);
+    const base = geom.cloneStrokes(strokes);
+    const next = strokes.filter(s => !idSet.has(s.id));
+    if (next.length !== strokes.length) {
+      pushUndo(base);
+      strokes = next;
+    }
+    previewPathIds = [];
+    render();
+    syncUi();
+    return true;
+  }
+
+  function disableMapHandlers() {
+    if (!map || savedHandlers) return;
+    savedHandlers = {};
+    for (const name of MAP_HANDLER_NAMES) {
+      const h = map[name];
+      if (!h || typeof h.isEnabled !== 'function' || typeof h.disable !== 'function') continue;
+      const wasEnabled = !!h.isEnabled();
+      savedHandlers[name] = wasEnabled;
+      if (wasEnabled) {
+        h.disable();
+      }
+    }
+  }
+
+  function restoreMapHandlers() {
+    if (!map || !savedHandlers) return;
+    for (const name of MAP_HANDLER_NAMES) {
+      if (!savedHandlers[name]) continue;
+      const h = map[name];
+      if (h && typeof h.enable === 'function') {
+        h.enable();
+      }
+    }
+    savedHandlers = null;
+  }
+
+  function isInsideHost(e) {
+    if (!els.host) return false;
+    if (typeof e.composedPath === 'function') {
+      const path = e.composedPath();
+      if (Array.isArray(path) && path.includes(els.host)) return true;
+    }
+    if (e.target === els.host) return true;
+    if (typeof els.host.contains === 'function' && e.target && els.host.contains(e.target)) return true;
+    return false;
+  }
+
+  function isInsideMap(e) {
+    if (!mapContainer) return false;
+    if (typeof e.composedPath === 'function') {
+      const path = e.composedPath();
+      if (Array.isArray(path) && (path.includes(mapContainer) || path.includes(svg) || path.includes(canvas))) {
+        return true;
+      }
+    }
+    if (e.target === mapContainer || e.target === svg || e.target === canvas) return true;
+    if (typeof mapContainer.contains === 'function' && e.target && mapContainer.contains(e.target)) return true;
+    if (typeof mapContainer.getBoundingClientRect === 'function' && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
+      const r = mapContainer.getBoundingClientRect();
+      if (r && r.width > 0 && r.height > 0) {
+        return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+      }
+    }
+    return false;
+  }
+
+  function shouldIntercept(e) {
+    if (!editing) return false;
+    if (isInsideHost(e)) return false;
+    if (interaction !== 'none') return true;
+    return isInsideMap(e);
+  }
+
+  function handlePointerDown(e) {
+    if (!editing) return;
+    // Right mouse button: interrupt active draw/erase and pan map
+    if (e.button === 2) {
+      if (interaction === 'drawing' || interaction === 'erasing') {
+        finishActiveInteraction(e);
+      }
+      multiHoverGeo = null;
+      interaction = 'panning';
+      activePointerId = e.pointerId;
+      panLastScreen = screenPoint(e);
+      setCaptureSafe(e.pointerId);
+      render();
+      return;
+    }
+
+    if (e.button !== 0) return;
+
+    if (tool === 'freehand') {
+      if (interaction !== 'none') finishActiveInteraction(e);
+      const pt = geoPoint(e);
+      pendingUndoBase = geom.cloneStrokes(strokes);
+      activeStroke = geom.createStroke(idGen, {
+        colour: currentColour,
+        widthPx: currentWidthPx,
+        metersPerPixel: geom.computeMetersPerPixel(map, pt),
+        geometry: [pt],
+        kind: 'freehand'
+      });
+      interaction = 'drawing';
+      activePointerId = e.pointerId;
+      setCaptureSafe(e.pointerId);
+      render();
+      return;
+    }
+
+    if (tool === 'polyline' || tool === 'curve') {
+      const pt = geoPoint(e);
+      multiPoints.push(pt);
+      multiHoverGeo = pt;
+      render();
+      syncUi();
+      return;
+    }
+
+    if (tool === 'eraser') {
+      if (interaction !== 'none') finishActiveInteraction(e);
+      const scr = screenPoint(e);
+      pendingUndoBase = geom.cloneStrokes(strokes);
+      eraseChanged = false;
+      eraserLastScreen = scr;
+      eraserHoverScreen = scr;
+      const res = geom.eraseStrokesWithCapsule(strokes, map, scr, scr, eraserRadiusPx, idGen);
+      if (res.changed) {
+        strokes = res.strokes;
+        eraseChanged = true;
+      }
+      interaction = 'erasing';
+      activePointerId = e.pointerId;
+      setCaptureSafe(e.pointerId);
+      render();
+      syncUi();
+      return;
+    }
+
+    if (tool === 'same-colour') {
+      const scr = screenPoint(e);
+      const hit = geom.pickStrokeAtScreenPoint(strokes, map, scr);
+      previewPathIds = hit ? geom.findConnectedSameColourPath(strokes, hit.id) : [];
+      if (previewPathIds.length > 0) {
+        setStatus(`同色経路 ${previewPathIds.length} 本を選択中。「消去を適用」で確定。`);
+      } else {
+        setStatus('同色経路消し: 対象となる線をクリック。');
+      }
+      render();
+      syncUi();
+      return;
+    }
+  }
+
+  function handlePointerMove(e) {
+    if (!editing) return;
+    if (interaction === 'panning') {
+      const cur = screenPoint(e);
+      if (panLastScreen && typeof map.panBy === 'function') {
+        const dx = panLastScreen[0] - cur[0];
+        const dy = panLastScreen[1] - cur[1];
+        if (dx !== 0 || dy !== 0) {
+          map.panBy([dx, dy], { animate: false });
+        }
+      }
+      panLastScreen = cur;
+      render();
+      return;
+    }
+
+    if (interaction === 'drawing' && activeStroke) {
+      activeStroke.geometry.push(geoPoint(e));
+      render();
+      return;
+    }
+
+    if (interaction === 'erasing') {
+      const scr = screenPoint(e);
+      eraserHoverScreen = scr;
+      if (eraserLastScreen) {
+        const res = geom.eraseStrokesWithCapsule(strokes, map, eraserLastScreen, scr, eraserRadiusPx, idGen);
+        if (res.changed) {
+          strokes = res.strokes;
+          eraseChanged = true;
+        }
+      }
+      eraserLastScreen = scr;
+      render();
+      return;
+    }
+
+    if (tool === 'eraser') {
+      eraserHoverScreen = screenPoint(e);
+      render();
+      return;
+    }
+
+    if ((tool === 'polyline' || tool === 'curve') && multiPoints.length > 0) {
+      multiHoverGeo = geoPoint(e);
+      render();
+      return;
+    }
+  }
+
+  function handlePointerUp(e) {
+    if (!editing) return;
+    if (interaction !== 'none') {
+      finishActiveInteraction(e);
+    }
+  }
+
+  function handlePointerCancel(e) {
+    if (interaction !== 'none') {
+      finishActiveInteraction(e);
+    }
+  }
+
+  function markHandled(e) {
+    if (!handledEvents || !e || typeof e !== 'object') return false;
+    if (handledEvents.has(e)) return true;
+    handledEvents.add(e);
+    return false;
+  }
+
+  function onWindowCapture(e) {
+    if (!shouldIntercept(e)) return;
+    if (typeof e.preventDefault === 'function') e.preventDefault();
+    if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+    else if (typeof e.stopPropagation === 'function') e.stopPropagation();
+
+    if (markHandled(e)) return;
+
+    if (e.type === 'pointerdown') {
+      handlePointerDown(e);
+    } else if (e.type === 'pointermove') {
+      handlePointerMove(e);
+    } else if (e.type === 'pointerup') {
+      handlePointerUp(e);
+    } else if (e.type === 'dblclick') {
+      if ((tool === 'polyline' || tool === 'curve') && multiPoints.length >= 2) {
+        commitMultiPoint();
+      }
+    }
+  }
+
+  function onWindowKeyDown(e) {
+    if (!editing) return;
+    const tag = e.target && e.target.tagName ? String(e.target.tagName).toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && String(e.key).toLowerCase() === 'z') {
+      if (undoStack.length > 0) {
+        e.preventDefault();
+        performUndo();
+      }
+      return;
+    }
+    if (tool === 'polyline' || tool === 'curve') {
+      if (e.key === 'Enter' && multiPoints.length >= 2) {
+        e.preventDefault();
+        commitMultiPoint();
+      } else if (e.key === 'Backspace' && multiPoints.length > 0) {
+        e.preventDefault();
+        undoMultiPoint();
+      } else if (e.key === 'Escape' && multiPoints.length > 0) {
+        e.preventDefault();
+        cancelMultiPoint();
+      }
+    } else if (tool === 'same-colour' && e.key === 'Escape' && previewPathIds.length > 0) {
+      e.preventDefault();
+      clearPathPreview();
+    }
+  }
+
+  function onWindowBlur() {
+    if (interaction !== 'none') finishActiveInteraction();
+    eraserHoverScreen = null;
+    multiHoverGeo = null;
+    render();
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden && interaction !== 'none') {
+      finishActiveInteraction();
+    }
+  }
+
+  function bindCaptureGuards() {
+    if (captureBound) return;
+    if (typeof window.addEventListener === 'function') {
+      for (const ev of INTERCEPT_EVENTS) {
+        window.addEventListener(ev, onWindowCapture, { capture: true });
+      }
+      window.addEventListener('pointercancel', handlePointerCancel, { capture: true });
+      window.addEventListener('blur', onWindowBlur);
+      window.addEventListener('keydown', onWindowKeyDown);
+    }
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    captureBound = true;
+  }
+
+  function unbindCaptureGuards() {
+    if (!captureBound) return;
+    if (typeof window.removeEventListener === 'function') {
+      for (const ev of INTERCEPT_EVENTS) {
+        window.removeEventListener(ev, onWindowCapture, { capture: true });
+      }
+      window.removeEventListener('pointercancel', handlePointerCancel, { capture: true });
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('keydown', onWindowKeyDown);
+    }
+    if (typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+    captureBound = false;
+  }
+
+  function statusForTool(t) {
+    if (t === 'freehand') return '左ドラッグで描画。右ドラッグで地図移動。';
+    if (t === 'polyline') return 'クリックで折れ線を追加。確定またはダブルクリックで完了。';
+    if (t === 'curve') return 'クリックで通過点を追加し平滑曲線を描画。確定で完了。';
+    if (t === 'eraser') return '左ドラッグでなぞった部分を消去。右ドラッグで地図移動。';
+    if (t === 'same-colour') return '同色経路消し: 線をクリックしてプレビューし適用。';
+    return '編集中。';
+  }
+
+  function setTool(nextTool) {
+    if (interaction !== 'none') finishActiveInteraction();
+    cancelMultiPoint();
+    clearPathPreview();
+    eraserHoverScreen = null;
+    tool = nextTool;
+    if (editing) setStatus(statusForTool(tool));
+    render();
+    syncUi();
+  }
+
+  function setEditing(enabled) {
+    const next = !!enabled;
+    if (editing === next) return;
+    if (interaction !== 'none') finishActiveInteraction();
+    cancelMultiPoint();
+    clearPathPreview();
+    eraserHoverScreen = null;
+    editing = next;
+    if (svg) svg.style.pointerEvents = editing ? 'auto' : 'none';
+    if (editing) {
+      disableMapHandlers();
+      bindCaptureGuards();
+      setStatus(statusForTool(tool));
+    } else {
+      unbindCaptureGuards();
+      restoreMapHandlers();
+      setStatus('描画はこのタブを閉じると消える。');
+    }
+    render();
+    syncUi();
+  }
+
+  function performUndo() {
+    if (interaction !== 'none') finishActiveInteraction();
+    clearPathPreview();
+    if (!undoStack.length) return;
+    strokes = undoStack.pop();
+    idGen.syncFromStrokes(strokes);
+    render();
+    syncUi();
+  }
+
+  function performClear() {
+    if (interaction !== 'none') finishActiveInteraction();
+    cancelMultiPoint();
+    clearPathPreview();
+    if (!strokes.length) return;
+    if (!confirm('描画した線をすべて消す？')) return;
+    pushUndo(geom.cloneStrokes(strokes));
+    strokes = [];
+    render();
+    syncUi();
+  }
+
+  // Bind panel UI events
+  if (els.toggle) {
+    els.toggle.addEventListener('click', () => {
+      if (!editing && !marked) {
+        if (!window.trainsworld || typeof window.trainsworld.markModded !== 'function') {
+          setStatus('MOD登録APIがないため開始できない。');
+          return;
+        }
+        if (!confirm('このMODを使うとゲームのセーブにMOD使用が記録され、ランキング対象外になる可能性がある。実験用の別セーブを開いている場合のみ続行する。')) {
+          return;
+        }
+        window.trainsworld.markModded('Map Sketch');
+        marked = true;
+      }
+      setEditing(!editing);
+    });
+  }
+
+  if (els.undo) els.undo.addEventListener('click', performUndo);
+  if (els.clear) els.clear.addEventListener('click', performClear);
+
+  for (const btn of els.toolBtns) {
+    btn.addEventListener('click', () => {
+      const next = btn.getAttribute && btn.getAttribute('data-tool');
+      if (next) setTool(next);
+    });
+  }
+
+  for (const sw of els.swatches) {
+    sw.addEventListener('click', () => {
+      const c = sw.getAttribute && sw.getAttribute('data-colour');
+      if (c) {
+        currentColour = geom.normalizeColour(c);
+        render();
+        syncUi();
+      }
+    });
+  }
+
+  if (els.colourInput) {
+    els.colourInput.addEventListener('input', e => {
+      const val = e && e.target ? e.target.value : els.colourInput.value;
+      currentColour = geom.normalizeColour(val);
+      render();
+      syncUi();
+    });
+  }
+
+  if (els.widthInput) {
+    els.widthInput.addEventListener('input', e => {
+      const val = e && e.target ? e.target.value : els.widthInput.value;
+      currentWidthPx = geom.clampWidthPx(val);
+      render();
+      syncUi();
+    });
+  }
+
+  if (els.eraserInput) {
+    els.eraserInput.addEventListener('input', e => {
+      const val = Number(e && e.target ? e.target.value : els.eraserInput.value);
+      if (Number.isFinite(val)) {
+        eraserRadiusPx = Math.max(4, Math.min(48, Math.round(val)));
+        render();
+        syncUi();
+      }
+    });
+  }
+
+  if (els.multiCommit) els.multiCommit.addEventListener('click', commitMultiPoint);
+  if (els.multiBack) els.multiBack.addEventListener('click', undoMultiPoint);
+  if (els.multiCancel) els.multiCancel.addEventListener('click', cancelMultiPoint);
+  if (els.pathApply) els.pathApply.addEventListener('click', applyPathErase);
+  if (els.pathCancel) els.pathCancel.addEventListener('click', clearPathPreview);
+
+  function attach() {
+    const candidate = window.tw && window.tw.map;
+    if (!candidate || typeof candidate.project !== 'function' || typeof candidate.unproject !== 'function') {
+      return false;
+    }
+    map = candidate;
+    canvas = map.getCanvas();
+    const canvasContainer = map.getCanvasContainer();
+    mapContainer = typeof map.getContainer === 'function' ? map.getContainer() : canvasContainer;
+
+    svg = document.createElementNS(SVG_NS, 'svg');
+    svg.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;z-index:10;pointer-events:none;touch-action:none';
+    svg.style.pointerEvents = 'none';
+    canvasContainer.append(svg);
+
+    // Direct SVG fallback listeners (for synthetic/mock dispatch directly on svg without window capture)
+    svg.addEventListener('pointerdown', e => {
+      if (!editing || markHandled(e)) return;
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      if (typeof e.stopPropagation === 'function') e.stopPropagation();
+      handlePointerDown(e);
+    });
+    svg.addEventListener('pointermove', e => {
+      if (!editing || markHandled(e)) return;
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      if (typeof e.stopPropagation === 'function') e.stopPropagation();
+      handlePointerMove(e);
+    });
+    svg.addEventListener('pointerup', e => {
+      if (!editing || markHandled(e)) return;
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      if (typeof e.stopPropagation === 'function') e.stopPropagation();
+      handlePointerUp(e);
+    });
+    svg.addEventListener('pointercancel', handlePointerCancel);
+
+    for (const ev of ['move', 'resize']) {
+      map.on(ev, () => {
+        render();
+        if (ev === 'resize') panel.reposition();
+      });
+    }
+
+    ready = true;
+    if (els.toggle) els.toggle.disabled = false;
+    setStatus('描画はこのタブを閉じると消える。');
+    panel.bindLayoutObservers(() => mapContainer);
+    syncUi();
+    return true;
+  }
+
   if (!attach()) {
     let tries = 0;
     const timer = setInterval(() => {
-      if (attach()) clearInterval(timer);
-      else if (++tries >= 60) { clearInterval(timer); status.textContent = '地図を取得できない。?debug=1 を確認し、ゲームを開いて再読込する。'; }
+      if (attach()) {
+        clearInterval(timer);
+      } else if (++tries >= 60) {
+        clearInterval(timer);
+        setStatus('地図を取得できない。?debug=1 を確認し、ゲームを開いて再読込する。');
+      }
     }, 1000);
   }
 })();
