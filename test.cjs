@@ -1140,9 +1140,9 @@ function attachMockTwPlanApi(t, opts = {}) {
   };
 }
 
-test('TW-000017 unit: manifest v0.3.0 load order and 4 track kinds RouteAsk contract', () => {
+test('TW-000017 unit: manifest v0.3.1 load order and 4 track kinds RouteAsk contract', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.version, '0.3.0');
+  assert.equal(manifest.version, '0.3.1');
   const scripts = manifest.content_scripts[0].js;
   assert.ok(scripts.includes('plan.js'));
   assert.ok(scripts.indexOf('plan.js') < scripts.indexOf('sketch.js'));
@@ -1306,7 +1306,7 @@ test('TW-000017 mock: 4 track kinds preview->single edit commit, original preser
   assert.equal(committedLines(t).length, 1);
 });
 
-test('TW-000017 mock: real PreviewAnswer.pts error triggers adaptive re-preview and blocks commit if non-convergent', async () => {
+test('TW-000017 mock: real PreviewAnswer.pts error triggers bounded adaptive re-preview and allows valid candidate commit with reference deviation', async () => {
   // Case A: First preview returns a shortcut far from original; second preview follows PIs closely -> converges
   const t1 = setup();
   let callIdx = 0;
@@ -1351,9 +1351,9 @@ test('TW-000017 mock: real PreviewAnswer.pts error triggers adaptive re-preview 
   assert.equal(tw1.previewCalls.length, 2);
   assert.equal(t1.fields['.plan-commit'].disabled, false);
 
-  // Case B: Preview ALWAYS returns a 500m-off shortcut -> blocks commit and draws red problem marker
+  // Case B (TW-000018 spec): Preview ALWAYS returns valid ok:true with 500m-off shortcut -> still allows commit with reference deviation, no red warning/problem marker
   const t2 = setup();
-  attachMockTwPlanApi(t2, {
+  const tw2 = attachMockTwPlanApi(t2, {
     onPreview(ask, cb, { anchorState, packToLocal }) {
       const a = { ...anchorState };
       const p0 = packToLocal(ask.from.x, ask.from.y, a);
@@ -1373,10 +1373,12 @@ test('TW-000017 mock: real PreviewAnswer.pts error triggers adaptive re-preview 
   t2.toolBtns['plan-convert'].fire('click');
   t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 50, clientY: 40 });
   await flushMicrotasks();
-  assert.equal(t2.fields['.plan-commit'].disabled, true);
-  assert.match(t2.fields['.plan-warning'].textContent, /許容値/);
+  assert.ok(tw2.previewCalls.length <= 1 + planMod.MAX_PREVIEW_REFINE_ROUNDS);
+  assert.equal(t2.fields['.plan-commit'].disabled, false);
+  assert.match(t2.fields['.plan-summary'].textContent, /原画との最大ずれ .*参考/);
+  assert.equal(t2.fields['.plan-warning'].textContent, '');
   const problemMarkers = t2.svg.children.filter(c => c.attrs['data-role'] === 'plan-problem-marker');
-  assert.equal(problemMarkers.length, 1);
+  assert.equal(problemMarkers.length, 0);
 });
 
 test('TW-000017 mock: ramp ON blocks flat crossing fallback with red marker; ramp OFF allows commit with warning', async () => {
@@ -1814,4 +1816,276 @@ test('TW-000017 regression: client.edit ambiguous/undefined responses are not tr
     await flushMicrotasks();
     assert.equal(twMock.editCalls.length, 1);
   }
+});
+
+test('TW-000018 regression: rough sketch with 22.8m (>20m) valid preview enables commit, shows reference deviation, preserves original, and sends single edit', async () => {
+  const t = setup();
+  const twMock = attachMockTwPlanApi(t, {
+    onPreview(ask, cb, { anchorState, packToLocal }) {
+      const a = { ...anchorState };
+      const p0 = packToLocal(ask.from.x, ask.from.y, a);
+      const p1 = packToLocal(ask.to.x, ask.to.y, a);
+      // Midpoint shifted by 22.8m (> regular tolM 20m)
+      cb({
+        ok: true,
+        cost: 480000,
+        lengthM: 41503,
+        issues: [],
+        pts: new Float32Array([
+          p0[0], p0[1], 0,
+          (p0[0] + p1[0]) * 0.5, p0[1] + 22.8, 0,
+          p1[0], p1[1], 0
+        ]),
+        marks: new Float32Array([])
+      });
+    }
+  });
+  t.fields['.toggle'].fire('click');
+  drawLine(t, 20, 40, 80, 40);
+  t.toolBtns['plan-convert'].fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+
+  assert.equal(t.fields['.plan-commit'].disabled, false);
+  assert.match(t.fields['.plan-summary'].textContent, /41503m/);
+  assert.match(t.fields['.plan-summary'].textContent, /原画との最大ずれ 22\.8m（参考）/);
+  assert.match(t.fields['.plan-summary'].textContent, /追加後に計画線の形状を調整/);
+  assert.equal(t.fields['.plan-warning'].textContent, '');
+  assert.equal(t.svg.children.filter(c => c.attrs['data-role'] === 'plan-problem-marker').length, 0);
+
+  // Single edit commit preserves original stroke by default
+  t.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+  assert.equal(twMock.editCalls.length, 1);
+  assert.equal(twMock.editCalls[0].op, 'route');
+  assert.equal(committedLines(t).length, 1);
+});
+
+test('TW-000018 regression: subsequent refinement failure, error degradation, or ramp-ON flat fallback preserves best prior eligible candidate and matching RouteAsk', async () => {
+  // Case A: Preview #1 returns valid ok:true with 30m error; Preview #2+ fail with Geom:RadiusTooSmall -> adopts #1
+  const t1 = setup();
+  let call1 = 0;
+  const tw1 = attachMockTwPlanApi(t1, {
+    onPreview(ask, cb, { anchorState, packToLocal }) {
+      call1 += 1;
+      if (call1 === 1) {
+        const a = { ...anchorState };
+        const p0 = packToLocal(ask.from.x, ask.from.y, a);
+        const p1 = packToLocal(ask.to.x, ask.to.y, a);
+        cb({
+          ok: true,
+          cost: 22000,
+          lengthM: 1200,
+          issues: [],
+          pts: new Float32Array([p0[0], p0[1], 0, (p0[0] + p1[0]) * 0.5, p0[1] + 30, 0, p1[0], p1[1], 0]),
+          marks: new Float32Array([])
+        });
+        return;
+      }
+      cb({ ok: false, issues: ['Geom:RadiusTooSmall'], pts: [], marks: [] });
+    }
+  });
+  t1.fields['.toggle'].fire('click');
+  t1.toolBtns.polyline.fire('click');
+  t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 20, clientY: 40 });
+  t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 40, clientY: 40 });
+  t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 60, clientY: 40 });
+  t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 80, clientY: 40 });
+  t1.fields['.multi-commit'].fire('click');
+
+  t1.toolBtns['plan-convert'].fire('click');
+  t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+
+  assert.ok(tw1.previewCalls.length >= 2);
+  assert.equal(t1.fields['.plan-commit'].disabled, false);
+  assert.equal(t1.fields['.plan-warning'].textContent, '');
+  assert.match(t1.fields['.plan-summary'].textContent, /1200m/);
+
+  t1.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+  assert.equal(tw1.editCalls.length, 1);
+  // Sent RouteAsk must match Preview #1 (not failed Preview #2+)
+  assert.deepEqual(tw1.editCalls[0].pis, tw1.previewCalls[0].ask.pis);
+
+  // Case B: Preview #1 has 25m error (eligible), Preview #2 degrades to 60m, Preview #3 has 5m error BUT ramp-ON flat crossing fallback -> adopts #1
+  const t2 = setup();
+  let call2 = 0;
+  const tw2 = attachMockTwPlanApi(t2, {
+    onPreview(ask, cb, { anchorState, packToLocal }) {
+      call2 += 1;
+      const a = { ...anchorState };
+      const p0 = packToLocal(ask.from.x, ask.from.y, a);
+      const p1 = packToLocal(ask.to.x, ask.to.y, a);
+      if (call2 === 1) {
+        cb({
+          ok: true,
+          cost: 15000,
+          lengthM: 900,
+          issues: [],
+          pts: new Float32Array([p0[0], p0[1], 0, (p0[0] + p1[0]) * 0.5, p0[1] + 25, 0, p1[0], p1[1], 0]),
+          marks: new Float32Array([])
+        });
+        return;
+      }
+      if (call2 === 2) {
+        cb({
+          ok: true,
+          cost: 16000,
+          lengthM: 950,
+          issues: [],
+          pts: new Float32Array([p0[0], p0[1], 0, (p0[0] + p1[0]) * 0.5, p0[1] + 60, 0, p1[0], p1[1], 0]),
+          marks: new Float32Array([])
+        });
+        return;
+      }
+      // 5m error (<= tolM 20m) but flat crossing fallback with ramp ON -> NOT eligible!
+      cb({
+        ok: true,
+        cost: 17000,
+        lengthM: 910,
+        issues: [],
+        pts: new Float32Array([p0[0], p0[1], 0, (p0[0] + p1[0]) * 0.5, p0[1] + 5, 0, p1[0], p1[1], 0]),
+        marks: new Float32Array([(p0[0] + p1[0]) * 0.5, p0[1], 0.1])
+      });
+    }
+  });
+  t2.fields['.toggle'].fire('click');
+  t2.toolBtns.polyline.fire('click');
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 20, clientY: 40 });
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 35, clientY: 40 });
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 65, clientY: 40 });
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 80, clientY: 40 });
+  t2.fields['.multi-commit'].fire('click');
+
+  t2.toolBtns['plan-convert'].fire('click');
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+
+  assert.equal(tw2.previewCalls.length, 3);
+  assert.equal(t2.fields['.plan-commit'].disabled, false);
+  assert.match(t2.fields['.plan-summary'].textContent, /900m/);
+  assert.match(t2.fields['.plan-summary'].textContent, /25\.0m（参考）/);
+  assert.equal(t2.fields['.plan-warning'].textContent, '');
+  assert.equal(t2.svg.children.filter(c => c.attrs['data-role'] === 'plan-problem-marker').length, 0);
+
+  t2.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+  assert.equal(tw2.editCalls.length, 1);
+  assert.deepEqual(tw2.editCalls[0].pis, tw2.previewCalls[0].ask.pis);
+});
+
+test('TW-000018 regression: genuine preview failure, ramp-ON flat fallback without eligible candidate, and timeout/world-change after eligible candidate still block commit', async () => {
+  // 1. Genuine preview failure (ok:false, non-retryable) -> blocked
+  const t1 = setup();
+  const tw1 = attachMockTwPlanApi(t1, {
+    onPreview(_ask, cb) {
+      cb({ ok: false, issues: ['Route:NoPath'], pts: [], marks: [] });
+    }
+  });
+  t1.fields['.toggle'].fire('click');
+  drawLine(t1, 20, 40, 80, 40);
+  t1.toolBtns['plan-convert'].fire('click');
+  t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(t1.fields['.plan-commit'].disabled, true);
+  assert.match(t1.fields['.plan-warning'].textContent, /Route:NoPath/);
+  t1.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+  assert.equal(tw1.editCalls.length, 0);
+
+  // 2. Ramp ON + flat crossing fallback with no eligible candidate -> blocked with red marker
+  const t2 = setup();
+  const tw2 = attachMockTwPlanApi(t2, {
+    flatMarkPack: [4000, 2000],
+    flatMarkCode: 0.2
+  });
+  t2.fields['.toggle'].fire('click');
+  drawLine(t2, 20, 40, 80, 40);
+  t2.toolBtns['plan-convert'].fire('click');
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(t2.fields['.plan-commit'].disabled, true);
+  assert.match(t2.fields['.plan-warning'].textContent, /平面交差/);
+  assert.equal(t2.svg.children.filter(c => c.attrs['data-role'] === 'plan-problem-marker').length, 1);
+  assert.equal(tw2.editCalls.length, 0);
+
+  // 3. Eligible candidate in round #1 followed by timeout in round #2 -> MUST NOT turn timeout into success
+  const t3 = setup();
+  let call3 = 0;
+  const tw3 = attachMockTwPlanApi(t3, {
+    onPreview(ask, cb, { anchorState, packToLocal }) {
+      call3 += 1;
+      if (call3 === 1) {
+        const a = { ...anchorState };
+        const p0 = packToLocal(ask.from.x, ask.from.y, a);
+        const p1 = packToLocal(ask.to.x, ask.to.y, a);
+        cb({
+          ok: true,
+          cost: 12000,
+          lengthM: 800,
+          issues: [],
+          pts: new Float32Array([p0[0], p0[1], 0, (p0[0] + p1[0]) * 0.5, p0[1] + 30, 0, p1[0], p1[1], 0]),
+          marks: new Float32Array([])
+        });
+      }
+      // Call #2 intentionally never calls cb -> triggers timeout
+    }
+  });
+  t3.fields['.toggle'].fire('click');
+  t3.toolBtns.polyline.fire('click');
+  t3.dispatchThroughDom(t3.svg, 'pointerdown', { clientX: 20, clientY: 40 });
+  t3.dispatchThroughDom(t3.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  t3.dispatchThroughDom(t3.svg, 'pointerdown', { clientX: 80, clientY: 40 });
+  t3.fields['.multi-commit'].fire('click');
+  t3.toolBtns['plan-convert'].fire('click');
+  t3.dispatchThroughDom(t3.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(tw3.previewCalls.length, 2);
+  t3.fireAllTimeouts();
+  await flushMicrotasks();
+  assert.equal(t3.fields['.plan-commit'].disabled, true);
+  assert.match(t3.fields['.plan-warning'].textContent, /タイムアウト/);
+
+  // 4. Eligible candidate in round #1 followed by world.version mutation before round #2 completes -> MUST block
+  const t4 = setup();
+  let call4 = 0;
+  let pending4 = null;
+  const tw4 = attachMockTwPlanApi(t4, {
+    onPreview(ask, cb, helpers) {
+      call4 += 1;
+      if (call4 === 1) {
+        const a = { ...helpers.anchorState };
+        const p0 = helpers.packToLocal(ask.from.x, ask.from.y, a);
+        const p1 = helpers.packToLocal(ask.to.x, ask.to.y, a);
+        cb({
+          ok: true,
+          cost: 12000,
+          lengthM: 800,
+          issues: [],
+          pts: new Float32Array([p0[0], p0[1], 0, (p0[0] + p1[0]) * 0.5, p0[1] + 30, 0, p1[0], p1[1], 0]),
+          marks: new Float32Array([])
+        });
+        return;
+      }
+      pending4 = { ask, cb, helpers };
+    }
+  });
+  t4.fields['.toggle'].fire('click');
+  t4.toolBtns.polyline.fire('click');
+  t4.dispatchThroughDom(t4.svg, 'pointerdown', { clientX: 20, clientY: 40 });
+  t4.dispatchThroughDom(t4.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  t4.dispatchThroughDom(t4.svg, 'pointerdown', { clientX: 80, clientY: 40 });
+  t4.fields['.multi-commit'].fire('click');
+  t4.toolBtns['plan-convert'].fire('click');
+  t4.dispatchThroughDom(t4.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.ok(pending4);
+  tw4.worldState.version += 1;
+  pending4.cb({ ok: false, issues: ['Geom:RadiusTooSmall'], pts: [], marks: [] });
+  await flushMicrotasks();
+  assert.equal(t4.fields['.plan-commit'].disabled, true);
+  assert.match(t4.fields['.plan-warning'].textContent, /再プレビュー/);
+  assert.equal(tw4.editCalls.length, 0);
 });

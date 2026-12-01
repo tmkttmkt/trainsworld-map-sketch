@@ -688,8 +688,8 @@
     let geomRetries = 0;
     let refineRounds = 0;
     let lastGeoAnswer = null;
-    let lastRouteAsk = null;
     let lastErrorInfo = null;
+    let bestEligible = null;
 
     try {
       while (true) {
@@ -706,7 +706,6 @@
 
         const geoAns = res.geoAnswer;
         lastGeoAnswer = geoAns;
-        lastRouteAsk = routeAsk;
 
         if (!geoAns.ok) {
           if (planMod.isRetryableGeomIssue(geoAns.issues) && geomRetries < planMod.MAX_PREVIEW_GEOM_RETRIES) {
@@ -726,7 +725,20 @@
         }
 
         const errInfo = planMod.measureBidirectionalErrorM(assembled.points, geoAns.ptsGeo);
+        const marksInfo = planMod.inspectPreviewMarks(geoAns.marksGeo, activeConfig.ramp);
         lastErrorInfo = errInfo;
+
+        if (!marksInfo.blocked) {
+          if (!bestEligible || errInfo.maxErrorM < bestEligible.errorInfo.maxErrorM) {
+            bestEligible = {
+              geoAnswer: geoAns,
+              routeAsk,
+              errorInfo: errInfo,
+              marksInfo
+            };
+          }
+        }
+
         if (errInfo.maxErrorM <= spec.tolM) {
           break;
         }
@@ -765,59 +777,40 @@
       return;
     }
 
-    planPreviewPtsGeo = lastGeoAnswer && Array.isArray(lastGeoAnswer.ptsGeo) ? lastGeoAnswer.ptsGeo : [];
+    if (!bestEligible) {
+      planPreviewPtsGeo = lastGeoAnswer && Array.isArray(lastGeoAnswer.ptsGeo) ? lastGeoAnswer.ptsGeo : [];
 
-    if (!lastGeoAnswer || !lastGeoAnswer.ok || planPreviewPtsGeo.length < 2) {
-      const issueText = lastGeoAnswer && lastGeoAnswer.issues && lastGeoAnswer.issues.length
-        ? lastGeoAnswer.issues.map(x => (typeof x === 'string' ? x : JSON.stringify(x))).join(', ')
-        : '経路を生成できない';
-      planState = 'blocked_preview';
-      planRouteAsk = null;
-      planFingerprint = null;
-      planSummaryText = `${spec.label}: プレビュー不成立`;
-      planWarningText = `計画線を生成できないため確定不可（${issueText}）。`;
-      setStatus('計画線プレビュー不成立。原画を調整して再プレビューすること。');
-      render();
-      syncUi();
-      return;
-    }
-
-    const lenM = Math.round(lastGeoAnswer.lengthM > 0 ? lastGeoAnswer.lengthM : assembled.totalLengthM);
-    const maxErrM = lastErrorInfo ? lastErrorInfo.maxErrorM : Infinity;
-
-    if (maxErrM > spec.tolM) {
-      planState = 'blocked_preview';
-      planRouteAsk = null;
-      planFingerprint = null;
-      if (lastErrorInfo && lastErrorInfo.worstPointGeo) {
-        planMarkers = [{
-          lng: lastErrorInfo.worstPointGeo[0],
-          lat: lastErrorInfo.worstPointGeo[1],
-          kind: 'problem',
-          label: '誤差超過箇所'
-        }];
+      if (!lastGeoAnswer || !lastGeoAnswer.ok || planPreviewPtsGeo.length < 2) {
+        const issueText = lastGeoAnswer && lastGeoAnswer.issues && lastGeoAnswer.issues.length
+          ? lastGeoAnswer.issues.map(x => (typeof x === 'string' ? x : JSON.stringify(x))).join(', ')
+          : '経路を生成できない';
+        planState = 'blocked_preview';
+        planRouteAsk = null;
+        planFingerprint = null;
+        planSummaryText = `${spec.label}: プレビュー不成立`;
+        planWarningText = `計画線を生成できないため確定不可（${issueText}）。`;
+        setStatus('計画線プレビュー不成立。設定や経路を見直して再プレビューすること。');
+        render();
+        syncUi();
+        return;
       }
-      planSummaryText = `${spec.label} / 長さ ${lenM}m / 最大誤差 ${maxErrM.toFixed(1)}m（許容 ${spec.tolM}m 超過）`;
-      planWarningText = `実プレビューと原画の誤差が許容値（${spec.tolM}m）を超過したため確定を禁止した。赤マーカー付近の原画を調整して再プレビューすること。`;
-      setStatus('計画線プレビュー誤差超過のため確定不可。');
-      render();
-      syncUi();
-      return;
-    }
 
-    const marksInfo = planMod.inspectPreviewMarks(lastGeoAnswer.marksGeo, activeConfig.ramp);
-    if (marksInfo.blocked) {
+      const lastMarksInfo = planMod.inspectPreviewMarks(lastGeoAnswer.marksGeo, activeConfig.ramp);
+      const lenM = Math.round(lastGeoAnswer.lengthM > 0 ? lastGeoAnswer.lengthM : assembled.totalLengthM);
+      const maxErrM = lastErrorInfo ? lastErrorInfo.maxErrorM : Infinity;
+      const errText = Number.isFinite(maxErrM) ? ` / 原画との最大ずれ ${maxErrM.toFixed(1)}m（参考）` : '';
+
       planState = 'blocked_preview';
       planRouteAsk = null;
       planFingerprint = null;
-      planMarkers = marksInfo.flatCrossings.map(m => ({
+      planMarkers = lastMarksInfo.flatCrossings.map(m => ({
         lng: m.lng,
         lat: m.lat,
         kind: 'problem',
         label: '平面交差フォールバック'
       }));
-      planSummaryText = `${spec.label} / 長さ ${lenM}m / 最大誤差 ${maxErrM.toFixed(1)}m`;
-      planWarningText = `立体交差が成立せず平面交差（${marksInfo.count}箇所）へフォールバックしたため確定を停止した。赤マーカー箇所の原画を調整するか立体交差をOFFにして再プレビューすること。`;
+      planSummaryText = `${spec.label} / 長さ ${lenM}m${errText}`;
+      planWarningText = `立体交差が成立せず平面交差（${lastMarksInfo.count}箇所）へフォールバックしたため確定を停止した。立体交差をOFFにするか条件を見直して再プレビューすること。`;
       setStatus('立体交差不成立のため確定を停止した。');
       render();
       syncUi();
@@ -830,22 +823,29 @@
       return;
     }
 
+    const chosenGeo = bestEligible.geoAnswer;
+    const chosenErr = bestEligible.errorInfo;
+    const chosenMarks = bestEligible.marksInfo;
+    const lenM = Math.round(chosenGeo.lengthM > 0 ? chosenGeo.lengthM : assembled.totalLengthM);
+    const maxErrM = chosenErr && Number.isFinite(chosenErr.maxErrorM) ? chosenErr.maxErrorM : 0;
+
+    planPreviewPtsGeo = chosenGeo.ptsGeo;
     planFingerprint = initialFingerprint;
     planState = 'ready_to_commit';
-    planRouteAsk = lastRouteAsk;
-    planMarkers = marksInfo.flatCrossings.map(m => ({
+    planRouteAsk = bestEligible.routeAsk;
+    planMarkers = chosenMarks.flatCrossings.map(m => ({
       lng: m.lng,
       lat: m.lat,
       kind: 'crossing',
       label: '平面交差'
     }));
     const trackText = activeConfig.single ? '単線' : '複線';
-    const costText = Number.isFinite(lastGeoAnswer.cost) ? ` / 費用 ${Math.round(lastGeoAnswer.cost)}` : '';
-    planSummaryText = `${spec.label} (${trackText} / 設計${activeConfig.design}km/h) / 長さ ${lenM}m / 最大誤差 ${maxErrM.toFixed(1)}m${costText}`;
-    planWarningText = marksInfo.count > 0
-      ? `注意: 平面交差が ${marksInfo.count} 箇所含まれる（立体交差OFF）。`
+    const costText = Number.isFinite(chosenGeo.cost) ? ` / 費用 ${Math.round(chosenGeo.cost)}` : '';
+    planSummaryText = `${spec.label} (${trackText} / 設計${activeConfig.design}km/h) / 長さ ${lenM}m / 原画との最大ずれ ${maxErrM.toFixed(1)}m（参考）${costText}\n必要なら追加後に計画線の形状を調整できる。`;
+    planWarningText = chosenMarks.count > 0
+      ? `注意: 平面交差が ${chosenMarks.count} 箇所含まれる（立体交差OFF）。`
       : '';
-    setStatus('プレビュー完了。「計画線を追加」で確定（ゲーム側Ctrl+Zで取消可）。');
+    setStatus('プレビュー完了。「計画線を追加」で確定（追加後に形状調整・ゲーム側Ctrl+Z可）。');
     render();
     syncUi();
   }
