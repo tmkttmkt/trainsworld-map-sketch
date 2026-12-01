@@ -109,7 +109,7 @@ function setup(opts = {}) {
       }
       return ev;
     }
-    attachShadow() { return shadow; }
+    attachShadow() { shadow.parentNode = this; return shadow; }
   }
 
   const toolBtns = ['freehand', 'polyline', 'curve', 'eraser', 'same-colour'].map(t =>
@@ -147,7 +147,9 @@ function setup(opts = {}) {
     '.path-cancel': new MockElement('button')
   };
 
-  const shadow = {
+  const shadow = Object.assign(new MockElement('#shadow-root'), {
+    mode: 'closed',
+    activeElement: null,
     innerHTML: '',
     querySelector: sel => singleFields[sel] || null,
     querySelectorAll: sel => {
@@ -155,7 +157,8 @@ function setup(opts = {}) {
       if (sel === '.swatch') return swatches;
       return [];
     }
-  };
+  });
+  shadow.append(...Object.values(singleFields), ...toolBtns, ...swatches);
 
   const root = new MockElement('html');
   const mapContainer = new MockElement('div');
@@ -170,6 +173,7 @@ function setup(opts = {}) {
   let scale = 1;
   let marks = 0;
   let accept = true;
+  let confirmations = 0;
   const panCalls = [];
   const mapEventHandlers = {};
 
@@ -252,7 +256,7 @@ function setup(opts = {}) {
   const ctx = {
     window: windowObj,
     document: documentObj,
-    confirm: () => accept,
+    confirm: () => { confirmations += 1; return accept; },
     setInterval() { throw new Error('unexpected wait'); },
     clearInterval() {},
     WeakSet,
@@ -279,6 +283,8 @@ function setup(opts = {}) {
     let cur = target;
     while (cur) { pathNodes.push(cur); cur = cur.parentNode; }
     pathNodes.push(documentObj, windowObj);
+    const insideShadow = pathNodes.includes(shadow);
+    if (insideShadow && type === 'keydown') shadow.activeElement = target;
 
     const ev = {
       type,
@@ -290,7 +296,10 @@ function setup(opts = {}) {
       defaultPrevented: false,
       stopped: false,
       stoppedImmediate: false,
-      composedPath: () => pathNodes,
+      composedPath() {
+        // Outside a closed root, internals are hidden and target is the host.
+        return insideShadow && this.target === host ? pathNodes.slice(pathNodes.indexOf(host)) : pathNodes;
+      },
       preventDefault() { this.defaultPrevented = true; },
       stopPropagation() { this.stopped = true; },
       stopImmediatePropagation() { this.stoppedImmediate = true; this.stopped = true; },
@@ -298,8 +307,13 @@ function setup(opts = {}) {
     };
 
     const chain = [...pathNodes].reverse(); // window -> document -> ... -> target
+    function retarget(node) {
+      ev.currentTarget = node;
+      ev.target = insideShadow && node !== shadow && !shadow.contains(node) ? host : target;
+    }
     // Capture phase
     for (const node of chain) {
+      retarget(node);
       const list = node === windowObj ? winListeners : node === documentObj ? docListeners : node.listeners;
       for (const l of [...list]) {
         if (l.type === type && l.capture) {
@@ -311,6 +325,7 @@ function setup(opts = {}) {
     }
     // Bubble/target phase
     for (const node of pathNodes) {
+      retarget(node);
       const list = node === windowObj ? winListeners : node === documentObj ? docListeners : node.listeners;
       for (const l of [...list]) {
         if (l.type === type && !l.capture) {
@@ -328,6 +343,9 @@ function setup(opts = {}) {
     toolBtns: Object.fromEntries(toolBtns.map(b => [b.getAttribute('data-tool'), b])),
     swatches: Object.fromEntries(swatches.map(b => [b.getAttribute('data-colour'), b])),
     host,
+    window: windowObj,
+    document: documentObj,
+    createElement: tag => new MockElement(tag),
     shadow,
     svg,
     canvas,
@@ -345,6 +363,7 @@ function setup(opts = {}) {
     setOffset(nx, ny = 0) { offsetX = nx; offsetY = ny; },
     setScale(s) { scale = s; },
     marks: () => marks,
+    confirmations: () => confirmations,
     reject() { accept = false; }
   };
 }
@@ -713,4 +732,275 @@ test('TW-000015: multi-point polyline and smooth curve support add, step-back, c
   t.svg.fire('pointermove', { clientX: 100, clientY: 140 });
   t.svg.fire('pointerup');
   assert.equal(t.svg.children.filter(c => c.tagName === 'POLYLINE' && c.attrs['data-stroke-id']).length, 3);
+});
+
+function committedLines(t) {
+  return t.svg.children.filter(c => c.tagName === 'POLYLINE' && c.attrs['data-stroke-id'] && !c.attrs['data-role']);
+}
+
+function drawLine(t, x1 = 20, y1 = 40, x2 = 100, y2 = 40) {
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: x1, clientY: y1 });
+  t.dispatchThroughDom(t.svg, 'pointermove', { clientX: x2, clientY: y2 });
+  t.dispatchThroughDom(t.svg, 'pointerup');
+}
+
+test('TW-000009 regression: capture owns Undo/Redo even with no history and releases ordinary keys and all keys on exit', () => {
+  const t = setup();
+  const gameKeys = [];
+  // Same ordering as the reported P1: game window bubble listener exists first.
+  t.window.addEventListener('keydown', e => gameKeys.push([e.key, e.defaultPrevented]));
+  const capturedByGame = [];
+  t.document.addEventListener('keydown', e => capturedByGame.push(e.key), { capture: true });
+  t.fields['.toggle'].fire('click');
+  drawLine(t);
+  assert.equal(committedLines(t).length, 1);
+  const undo = t.dispatchThroughDom(t.canvas, 'keydown', { key: 'z', ctrlKey: true });
+  assert.equal(undo.defaultPrevented, true);
+  assert.equal(committedLines(t).length, 0);
+  assert.deepEqual(gameKeys, []);
+  assert.deepEqual(capturedByGame, []);
+
+  for (const shortcut of [
+    { key: 'z', ctrlKey: true }, { key: 'Z', metaKey: true },
+    { key: 'z', ctrlKey: true, shiftKey: true }, { key: 'Z', metaKey: true, shiftKey: true },
+    { key: 'y', ctrlKey: true }
+  ]) {
+    assert.equal(t.dispatchThroughDom(t.canvas, 'keydown', shortcut).defaultPrevented, true);
+  }
+  assert.deepEqual(gameKeys, []);
+  assert.deepEqual(capturedByGame, []);
+
+  for (const key of ['a', '+', 'Escape']) {
+    assert.equal(t.dispatchThroughDom(t.canvas, 'keydown', { key }).defaultPrevented, false);
+  }
+  assert.deepEqual(gameKeys.map(k => k[0]), ['a', '+', 'Escape']);
+  t.fields['.toggle'].fire('click');
+  gameKeys.length = 0;
+  assert.equal(t.dispatchThroughDom(t.canvas, 'keydown', { key: 'z', ctrlKey: true }).defaultPrevented, false);
+  assert.deepEqual(gameKeys, [['z', false]]);
+  // Rebinding does not leave a stale key listener behind.
+  t.fields['.toggle'].fire('click');
+  t.fields['.toggle'].fire('click');
+  t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Enter' });
+  assert.deepEqual(gameKeys, [['z', false], ['Enter', false]]);
+});
+
+test('TW-000009/15 regression: multi-point keys are consumed in capture, including empty drafts, while unrelated keys pass', () => {
+  for (const mode of ['polyline', 'curve']) {
+    const t = setup();
+    const gameKeys = [];
+    t.window.addEventListener('keydown', e => gameKeys.push(e.key));
+    t.fields['.toggle'].fire('click');
+    t.toolBtns[mode].fire('click');
+    for (const key of ['Enter', 'Backspace', 'Escape']) {
+      assert.equal(t.dispatchThroughDom(t.canvas, 'keydown', { key }).defaultPrevented, true);
+    }
+    const point = (clientX, clientY) => t.dispatchThroughDom(t.svg, 'pointerdown', { clientX, clientY });
+    point(20, 40); point(80, 40); point(100, 60);
+    t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Backspace' });
+    assert.equal(t.fields['.multi-count'].textContent, '2 点');
+    t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Enter' });
+    assert.equal(committedLines(t).length, 1);
+    point(20, 80);
+    t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Escape' });
+    assert.equal(t.fields['.multi-count'].textContent, '0 点');
+    assert.deepEqual(gameKeys, []);
+    t.dispatchThroughDom(t.canvas, 'keydown', { key: 'x' });
+    assert.deepEqual(gameKeys, ['x']);
+  }
+});
+
+test('TW-000009 regression: closed-shadow native inputs retain key targets/defaults without reaching game or sketch Undo', () => {
+  const t = setup();
+  const gameKeys = [];
+  const outsideTargets = [];
+  t.window.addEventListener('keydown', e => gameKeys.push(e.key));
+  t.window.addEventListener('keydown', e => {
+    outsideTargets.push(e.target);
+    assert.equal(e.composedPath().includes(t.shadow), false);
+  }, { capture: true });
+  t.fields['.toggle'].fire('click');
+  drawLine(t);
+  t.toolBtns.polyline.fire('click');
+  const nativeNodes = ['input', 'textarea', 'select', 'div'].map(tag => t.createElement(tag));
+  nativeNodes[3].setAttribute('contenteditable', 'true');
+  const nestedEditable = t.createElement('span');
+  nativeNodes[3].append(nestedEditable);
+  t.shadow.append(...nativeNodes);
+  nativeNodes.push(nestedEditable, t.fields['.width-input']);
+  const keys = [
+    { key: 'z', ctrlKey: true }, { key: 'z', ctrlKey: true, shiftKey: true },
+    { key: 'y', ctrlKey: true }, { key: 'Enter' }, { key: 'Backspace' },
+    { key: 'Escape' }, { key: 'ArrowRight' }, { key: 'a' }
+  ];
+  for (const node of nativeNodes) {
+    let atTarget = 0;
+    node.addEventListener('keydown', () => { atTarget += 1; });
+    for (const key of keys) {
+      const ev = t.dispatchThroughDom(node, 'keydown', key);
+      assert.equal(ev.defaultPrevented, false, `${node.tagName}: native ${key.key} must remain enabled`);
+    }
+    assert.equal(atTarget, keys.length);
+  }
+  assert.equal(outsideTargets.length, nativeNodes.length * keys.length);
+  assert.ok(outsideTargets.every(target => target === t.host));
+  assert.deepEqual(gameKeys, []);
+  assert.equal(committedLines(t).length, 1);
+  // Enter on a panel button is also a native activation, not a multi-point commit.
+  const buttonKey = t.dispatchThroughDom(t.fields['.multi-cancel'], 'keydown', { key: 'Enter' });
+  assert.equal(buttonKey.defaultPrevented, false);
+  assert.deepEqual(gameKeys, []);
+  t.fields['.toggle'].fire('click');
+  t.dispatchThroughDom(nativeNodes[0], 'keydown', { key: 'z', ctrlKey: true });
+  assert.deepEqual(gameKeys, ['z']);
+});
+
+test('TW-000015 regression: complete double-click sequences create neither duplicate final vertices nor zero-length strokes', () => {
+  for (const mode of ['polyline', 'curve']) {
+    for (const jitter of [0, 1]) {
+      const t = setup();
+      t.fields['.toggle'].fire('click');
+      t.toolBtns[mode].fire('click');
+      function click(x, y, count = 1) {
+        t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: x, clientY: y, detail: 0 });
+        t.dispatchThroughDom(t.svg, 'pointerup', { clientX: x, clientY: y });
+        t.dispatchThroughDom(t.svg, 'click', { clientX: x, clientY: y, detail: count });
+      }
+      function doubleClick(x, y) {
+        click(x, y);
+        click(x + jitter, y + jitter, 2);
+        t.dispatchThroughDom(t.svg, 'dblclick', { clientX: x + jitter, clientY: y + jitter, detail: 2 });
+      }
+      doubleClick(20, 40);
+      assert.equal(committedLines(t).length, 0);
+      assert.equal(t.fields['.undo'].disabled, true);
+      assert.equal(t.fields['.multi-count'].textContent, '1 点');
+      doubleClick(80, 40);
+      assert.equal(committedLines(t).length, 1);
+      assert.equal(committedLines(t)[0].attrs.points, '10,20 70,20');
+      assert.equal(t.fields['.multi-count'].textContent, '0 点');
+      t.fields['.undo'].fire('click');
+      assert.equal(committedLines(t).length, 0);
+    }
+  }
+});
+
+test('TW-000012/13 regression: erased gaps cannot snap closed at mismatched zoom; original ends and newly drawn bridges still connect', () => {
+  const ids = geom.createIdGenerator('gap');
+  const metresPerDegree = geom.haversineMeters([0, 0], [1, 0]);
+  let zoomScale = 20;
+  const map = {
+    project: ([x, y]) => ({ x: x * metresPerDegree * zoomScale, y: y * metresPerDegree * zoomScale }),
+    unproject: ([x, y]) => ({ lng: x / (metresPerDegree * zoomScale), lat: y / (metresPerDegree * zoomScale) })
+  };
+  const make = (fromM, toM) => geom.createStroke(ids, {
+    colour: '#f00', widthPx: 4, metersPerPixel: 1,
+    geometry: [[fromM / metresPerDegree, 0], [toM / metresPerDegree, 0]]
+  });
+  const original = make(0, 400);
+  const neighbour = make(400, 500);
+  const before = geom.cloneStrokes([original, neighbour]);
+  const cut = geom.eraseStrokesWithCapsule([original, neighbour], map, [4000, -20], [4000, 20], 4, ids);
+  assert.equal(cut.strokes.length, 3);
+  let [left, right] = cut.strokes;
+  // Actual erased gap is 0.6m, much smaller than the original connection tolerance (10m).
+  assert.ok(geom.haversineMeters(left.geometry.at(-1), right.geometry[0]) < 1);
+  assert.deepEqual(geom.findConnectedSameColourPath(cut.strokes, left.id), [left.id]);
+  assert.deepEqual(geom.findConnectedSameColourPath(cut.strokes, right.id), [right.id, neighbour.id]);
+  assert.strictEqual(cut.strokes[2], neighbour);
+  for (zoomScale of [0.5, 1, 50]) {
+    assert.deepEqual(geom.findConnectedSameColourPath(cut.strokes, left.id), [left.id]);
+  }
+  // Snapshots preserve boundary metadata, independently of the original arrays.
+  const cloned = geom.cloneStrokes(cut.strokes);
+  assert.deepEqual(cloned[0].endpointBlocks, left.endpointBlocks);
+  assert.notStrictEqual(cloned[0].endpointBlocks.end, left.endpointBlocks.end);
+  // A subsequent trim keeps the root provenance, so splitting again cannot heal the gap.
+  zoomScale = 20;
+  const recut = geom.eraseStrokesWithCapsule(cloned, map, [3990, 0], [3990, 0], 4, ids);
+  [left, right] = recut.strokes;
+  assert.equal(left.sourceId, original.id);
+  assert.deepEqual(geom.findConnectedSameColourPath(recut.strokes, left.id), [left.id]);
+  const bridge = geom.createStroke(ids, {
+    colour: '#ff0000', widthPx: 4, metersPerPixel: 0.05,
+    geometry: [left.geometry.at(-1), right.geometry[0]]
+  });
+  assert.deepEqual(geom.findConnectedSameColourPath([...recut.strokes, bridge], left.id),
+    [left.id, bridge.id, right.id, neighbour.id]);
+  assert.deepEqual(geom.findConnectedSameColourPath(before, original.id), [original.id, neighbour.id]);
+});
+
+test('MOD regression: idempotent API is rechecked at gesture/commit/start boundaries after game changes, never each move', () => {
+  const t = setup();
+  const markedGames = new Set();
+  let game = 'A';
+  let calls = 0;
+  t.window.trainsworld.markModded = name => {
+    assert.equal(name, 'Map Sketch');
+    calls += 1;
+    markedGames.add(game);
+  };
+  t.fields['.toggle'].fire('click');
+  assert.equal(t.confirmations(), 1);
+  assert.equal(calls, 1);
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 20, clientY: 40 });
+  const afterDown = calls;
+  for (let x = 30; x <= 100; x += 10) {
+    t.dispatchThroughDom(t.svg, 'pointermove', { clientX: x, clientY: 40 });
+  }
+  assert.equal(calls, afterDown);
+  game = 'B'; // Same API and map object, switched while a gesture is active.
+  t.dispatchThroughDom(t.svg, 'pointerup');
+  assert.equal(markedGames.has('B'), true);
+  game = 'C'; // Switched while editing remains enabled.
+  drawLine(t, 20, 80, 100, 80);
+  assert.equal(markedGames.has('C'), true);
+  t.toolBtns.polyline.fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 20, clientY: 120 });
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 100, clientY: 120 });
+  game = 'D';
+  t.fields['.multi-commit'].fire('click');
+  assert.equal(markedGames.has('D'), true);
+  t.fields['.toggle'].fire('click');
+  game = 'E';
+  t.fields['.toggle'].fire('click');
+  assert.equal(markedGames.has('E'), true);
+  assert.equal(t.confirmations(), 1);
+  assert.equal(committedLines(t).length, 3);
+});
+
+test('MOD regression: missing/throwing/refusing API prevents new strokes, active commits, and editing entry without losing consent', () => {
+  const failures = [undefined, () => { throw new Error('unavailable'); }, () => false];
+  for (const failure of failures) {
+    const t = setup();
+    t.fields['.toggle'].fire('click');
+    drawLine(t);
+    t.window.trainsworld.markModded = failure;
+    drawLine(t, 20, 80, 100, 80);
+    assert.equal(committedLines(t).length, 1);
+    t.fields['.toggle'].fire('click');
+    t.fields['.toggle'].fire('click');
+    assert.equal(t.svg.style.pointerEvents, 'none');
+    assert.match(t.fields['.status'].textContent, /MOD登録/);
+    assert.equal(t.mapHandlers.dragPan.isEnabled(), true);
+    t.window.trainsworld.markModded = () => {};
+    t.fields['.toggle'].fire('click');
+    assert.equal(t.svg.style.pointerEvents, 'auto');
+    // Fail between freehand down and up: discard the unregistered draft.
+    t.dispatchThroughDom(t.svg, 'pointerdown');
+    t.dispatchThroughDom(t.svg, 'pointermove', { clientX: 100, clientY: 40 });
+    t.window.trainsworld.markModded = failure;
+    t.dispatchThroughDom(t.svg, 'pointerup');
+    assert.equal(committedLines(t).length, 1);
+    // Fail between multi-point entry and commit: do not commit or add Undo.
+    t.window.trainsworld.markModded = () => {};
+    t.toolBtns.polyline.fire('click');
+    t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 20, clientY: 120 });
+    t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 100, clientY: 120 });
+    t.window.trainsworld.markModded = failure;
+    t.fields['.multi-commit'].fire('click');
+    assert.equal(committedLines(t).length, 1);
+    assert.equal(t.fields['.multi-count'].textContent, '2 点');
+    assert.equal(t.confirmations(), 1);
+  }
 });

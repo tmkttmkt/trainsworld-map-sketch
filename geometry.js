@@ -33,12 +33,18 @@
   function cloneStroke(stroke) {
     return {
       id: stroke.id,
+      sourceId: stroke.sourceId || stroke.id,
+      endpointBlocks: cloneEndpointBlocks(stroke.endpointBlocks),
       colour: stroke.colour,
       widthPx: stroke.widthPx,
       metersPerPixel: stroke.metersPerPixel,
       kind: stroke.kind || 'freehand',
       geometry: stroke.geometry.map(clonePoint)
     };
+  }
+
+  function cloneEndpointBlocks(blocks = {}) {
+    return { start: [...(blocks.start || [])], end: [...(blocks.end || [])] };
   }
 
   function cloneStrokes(strokes) {
@@ -103,8 +109,11 @@
 
   function createStroke(idGen, { colour, widthPx, metersPerPixel, geometry, kind = 'freehand' }) {
     const cleanGeom = (geometry || []).map(clonePoint);
+    const id = typeof idGen === 'string' ? idGen : idGen.next();
     return {
-      id: typeof idGen === 'string' ? idGen : idGen.next(),
+      id,
+      sourceId: id,
+      endpointBlocks: { start: [], end: [] },
       colour: normalizeColour(colour),
       widthPx: clampWidthPx(widthPx),
       metersPerPixel: Number.isFinite(metersPerPixel) && metersPerPixel > 0 ? metersPerPixel : 1,
@@ -263,6 +272,10 @@
   function eraseStrokesWithCapsule(strokes, map, screenA, screenB, eraserRadiusPx, idGen, minFragmentPx = MIN_FRAGMENT_PX) {
     const nextStrokes = [];
     let changed = false;
+    // A newly cut endpoint must not snap back to any pre-existing stroke across
+    // the erased gap. Stable source ids survive later splits/Undo. Strokes drawn
+    // after this cut are absent from the block list and can explicitly bridge it.
+    const cutBlocks = [...new Set(strokes.map(s => s.sourceId || s.id))];
 
     for (const stroke of strokes) {
       const geom = stroke.geometry;
@@ -304,6 +317,8 @@
       const fragments = [];
       let curGeo = [];
       let curScr = [];
+      let curStartPosition = 0;
+      let curEndPosition = 0;
 
       function pushVertex(geoPt, scrPt) {
         if (curScr.length > 0) {
@@ -316,7 +331,14 @@
 
       function flushFragment() {
         if (curGeo.length >= 2 && screenPolylineLength(curScr) >= minFragmentPx) {
-          fragments.push(curGeo);
+          const inherited = stroke.endpointBlocks || {};
+          fragments.push({
+            geometry: curGeo,
+            endpointBlocks: {
+              start: [...(curStartPosition === 0 ? inherited.start || [] : cutBlocks)],
+              end: [...(curEndPosition === geom.length - 1 ? inherited.end || [] : cutBlocks)]
+            }
+          });
         }
         curGeo = [];
         curScr = [];
@@ -350,6 +372,8 @@
           }
           const a = pointAt(i, t0);
           const b = pointAt(i, t1);
+          if (!curGeo.length) curStartPosition = i + t0;
+          curEndPosition = i + t1;
           pushVertex(a.geo, a.scr);
           pushVertex(b.geo, b.scr);
           if (t1 < 1 - 1e-6) {
@@ -359,14 +383,16 @@
       }
       flushFragment();
 
-      for (const fragGeo of fragments) {
+      for (const fragment of fragments) {
         nextStrokes.push({
           id: idGen.next(),
+          sourceId: stroke.sourceId || stroke.id,
+          endpointBlocks: fragment.endpointBlocks,
           colour: stroke.colour,
           widthPx: stroke.widthPx,
           metersPerPixel: stroke.metersPerPixel,
           kind: stroke.kind || 'freehand',
-          geometry: fragGeo
+          geometry: fragment.geometry
         });
       }
     }
@@ -466,6 +492,10 @@
         const thresholdM = (w1 + w2) * 0.5 + alpha * maxMpp;
 
         for (const enterEnd of ['start', 'end']) {
+          const exitBlocks = currentStroke.endpointBlocks && currentStroke.endpointBlocks[exitEnd];
+          const enterBlocks = cand.endpointBlocks && cand.endpointBlocks[enterEnd];
+          if ((exitBlocks && exitBlocks.includes(cand.sourceId || cand.id)) ||
+              (enterBlocks && enterBlocks.includes(currentStroke.sourceId || currentStroke.id))) continue;
           const enterPt = endpointPoint(cand, enterEnd);
           const distM = haversineMeters(exitPt, enterPt);
           if (distM > thresholdM) continue;

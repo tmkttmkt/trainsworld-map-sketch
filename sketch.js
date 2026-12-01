@@ -31,7 +31,7 @@
 
   let ready = false;
   let editing = false;
-  let marked = false;
+  let consentGranted = false;
   let tool = 'freehand';
   let currentColour = geom.DEFAULT_COLOUR;
   let currentWidthPx = geom.DEFAULT_WIDTH_PX;
@@ -53,6 +53,7 @@
   // Multi-point drawing state (polyline / curve)
   let multiPoints = [];
   let multiHoverGeo = null;
+  let multiPointAddedOnDown = false;
 
   // Same-colour path erase preview state
   let previewPathIds = [];
@@ -247,7 +248,7 @@
     const pid = e && e.pointerId !== undefined ? e.pointerId : activePointerId;
     if (interaction === 'drawing') {
       releaseCaptureSafe(pid);
-      if (activeStroke && activeStroke.geometry.length >= 2) {
+      if (activeStroke && activeStroke.geometry.length >= 2 && ensureModMarked()) {
         pushUndo(pendingUndoBase);
         strokes.push(activeStroke);
       }
@@ -285,6 +286,8 @@
 
   function commitMultiPoint() {
     if (multiPoints.length < 2) return false;
+    if (!multiPoints.some(p => p[0] !== multiPoints[0][0] || p[1] !== multiPoints[0][1])) return false;
+    if (!ensureModMarked()) return false;
     const base = geom.cloneStrokes(strokes);
     const geometry = buildMultiGeometry(multiPoints, tool);
     const mpp = geom.computeMetersPerPixel(map, multiPoints[0]);
@@ -422,6 +425,7 @@
     }
 
     if (e.button !== 0) return;
+    if (tool !== 'same-colour' && !ensureModMarked()) return;
 
     if (tool === 'freehand') {
       if (interaction !== 'none') finishActiveInteraction(e);
@@ -442,8 +446,18 @@
     }
 
     if (tool === 'polyline' || tool === 'curve') {
+      multiPointAddedOnDown = false;
       const pt = geoPoint(e);
+      // The second pointerdown of a double click is not another vertex.
+      // Also handle synthetic events without a click count and exact repeated clicks.
+      const last = multiPoints[multiPoints.length - 1];
+      if (last) {
+        const q = map.project(last);
+        const scr = screenPoint(e);
+        if (e.detail >= 2 || Math.hypot(q.x - scr[0], q.y - scr[1]) < 1e-6) return;
+      }
       multiPoints.push(pt);
+      multiPointAddedOnDown = true;
       multiHoverGeo = pt;
       render();
       syncUi();
@@ -569,6 +583,12 @@
       handlePointerMove(e);
     } else if (e.type === 'pointerup') {
       handlePointerUp(e);
+    } else if (e.type === 'click' && e.detail === 2 && multiPointAddedOnDown &&
+               (tool === 'polyline' || tool === 'curve')) {
+      // PointerEvent.detail can be zero. The click count is reliable here:
+      // remove the second down's vertex, including small double-click jitter.
+      multiPointAddedOnDown = false;
+      undoMultiPoint();
     } else if (e.type === 'dblclick') {
       if ((tool === 'polyline' || tool === 'curve') && multiPoints.length >= 2) {
         commitMultiPoint();
@@ -578,31 +598,58 @@
 
   function onWindowKeyDown(e) {
     if (!editing) return;
-    const tag = e.target && e.target.tagName ? String(e.target.tagName).toUpperCase() : '';
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    // A closed shadow retargets input events to the host outside the root.
+    // Keep native editing/default actions; the shadow bubble guard stops game keys.
+    const inPanel = isInsideHost(e);
+    const target = inPanel && els.shadow ? els.shadow.activeElement || e.target : e.target;
+    if (isNativeEditor(target)) return;
 
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && String(e.key).toLowerCase() === 'z') {
-      if (undoStack.length > 0) {
-        e.preventDefault();
-        performUndo();
-      }
+    const key = String(e.key).toLowerCase();
+    const command = e.ctrlKey || e.metaKey;
+    if (command && !e.altKey && (key === 'z' || key === 'y')) {
+      consumeKey(e);
+      // No sketch redo exists. Reserve it too, even with an empty undo stack.
+      if (key === 'z' && !e.shiftKey) performUndo();
       return;
     }
+    // Enter/Space on panel buttons must retain native button activation.
+    if (inPanel || command || e.altKey) return;
     if (tool === 'polyline' || tool === 'curve') {
-      if (e.key === 'Enter' && multiPoints.length >= 2) {
-        e.preventDefault();
+      if (e.key === 'Enter') {
+        consumeKey(e);
         commitMultiPoint();
-      } else if (e.key === 'Backspace' && multiPoints.length > 0) {
-        e.preventDefault();
+      } else if (e.key === 'Backspace') {
+        consumeKey(e);
         undoMultiPoint();
-      } else if (e.key === 'Escape' && multiPoints.length > 0) {
-        e.preventDefault();
+      } else if (e.key === 'Escape') {
+        consumeKey(e);
         cancelMultiPoint();
       }
     } else if (tool === 'same-colour' && e.key === 'Escape' && previewPathIds.length > 0) {
-      e.preventDefault();
+      consumeKey(e);
       clearPathPreview();
     }
+  }
+
+  function isNativeEditor(target) {
+    for (let node = target; node && node !== els.host; node = node.parentNode) {
+      const tag = String(node.tagName || '').toUpperCase();
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || node.isContentEditable) return true;
+      const editable = node.getAttribute && node.getAttribute('contenteditable');
+      if (editable !== null && editable !== undefined) return String(editable).toLowerCase() !== 'false';
+    }
+    return false;
+  }
+
+  function consumeKey(e) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
+
+  function onPanelKeyDown(e) {
+    // Let inputs/selects/contenteditable and buttons receive the event first.
+    // Do not preventDefault: arrows, selection, text undo, and Enter remain native.
+    if (editing) e.stopPropagation();
   }
 
   function onWindowBlur() {
@@ -626,8 +673,9 @@
       }
       window.addEventListener('pointercancel', handlePointerCancel, { capture: true });
       window.addEventListener('blur', onWindowBlur);
-      window.addEventListener('keydown', onWindowKeyDown);
+      window.addEventListener('keydown', onWindowKeyDown, { capture: true });
     }
+    els.shadow.addEventListener('keydown', onPanelKeyDown);
     if (typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', onVisibilityChange);
     }
@@ -642,8 +690,9 @@
       }
       window.removeEventListener('pointercancel', handlePointerCancel, { capture: true });
       window.removeEventListener('blur', onWindowBlur);
-      window.removeEventListener('keydown', onWindowKeyDown);
+      window.removeEventListener('keydown', onWindowKeyDown, { capture: true });
     }
+    els.shadow.removeEventListener('keydown', onPanelKeyDown);
     if (typeof document.removeEventListener === 'function') {
       document.removeEventListener('visibilitychange', onVisibilityChange);
     }
@@ -715,18 +764,36 @@
   }
 
   // Bind panel UI events
+  function ensureModMarked() {
+    if (!consentGranted) return false;
+    const api = window.trainsworld;
+    if (!api || typeof api.markModded !== 'function') {
+      setStatus('MOD登録APIがないため描画できない。');
+      return false;
+    }
+    try {
+      // The game's API is idempotent and latches the mark for subsequent games.
+      // Revalidate at operation boundaries, never on every pointermove.
+      if (api.markModded('Map Sketch') === false) throw new Error('MOD registration refused');
+      return true;
+    } catch (_) {
+      setStatus('MOD登録に失敗したため描画できない。');
+      return false;
+    }
+  }
+
   if (els.toggle) {
     els.toggle.addEventListener('click', () => {
-      if (!editing && !marked) {
+      if (!editing) {
         if (!window.trainsworld || typeof window.trainsworld.markModded !== 'function') {
           setStatus('MOD登録APIがないため開始できない。');
           return;
         }
-        if (!confirm('このMODを使うとゲームのセーブにMOD使用が記録され、ランキング対象外になる可能性がある。実験用の別セーブを開いている場合のみ続行する。')) {
+        if (!consentGranted && !confirm('このMODを使うとゲームのセーブにMOD使用が記録され、ランキング対象外になる可能性がある。実験用の別セーブを開いている場合のみ続行する。')) {
           return;
         }
-        window.trainsworld.markModded('Map Sketch');
-        marked = true;
+        consentGranted = true;
+        if (!ensureModMarked()) return;
       }
       setEditing(!editing);
     });
