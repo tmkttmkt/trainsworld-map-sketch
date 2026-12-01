@@ -5,10 +5,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const geomSource = fs.readFileSync(path.join(__dirname, 'geometry.js'), 'utf8');
+const planSource = fs.readFileSync(path.join(__dirname, 'plan.js'), 'utf8');
 const uiSource = fs.readFileSync(path.join(__dirname, 'ui.js'), 'utf8');
 const sketchSource = fs.readFileSync(path.join(__dirname, 'sketch.js'), 'utf8');
 
 const geom = require('./geometry.js');
+const planMod = require('./plan.js');
 const uiMod = require('./ui.js');
 
 function createClassList() {
@@ -112,7 +114,7 @@ function setup(opts = {}) {
     attachShadow() { shadow.parentNode = this; return shadow; }
   }
 
-  const toolBtns = ['freehand', 'polyline', 'curve', 'eraser', 'same-colour'].map(t =>
+  const toolBtns = ['freehand', 'polyline', 'curve', 'eraser', 'same-colour', 'plan-convert'].map(t =>
     new MockElement('button', { 'data-tool': t })
   );
   const swatches = uiMod.PRESET_COLOURS.map(c =>
@@ -131,6 +133,7 @@ function setup(opts = {}) {
     '.eraser-section': new MockElement('div'),
     '.multi-section': new MockElement('div'),
     '.path-section': new MockElement('div'),
+    '.plan-section': new MockElement('div'),
     '.edit-hint': new MockElement('p'),
     '.colour-input': Object.assign(new MockElement('input'), { value: '#ff5349' }),
     '.colour-code': new MockElement('span'),
@@ -144,7 +147,19 @@ function setup(opts = {}) {
     '.multi-cancel': new MockElement('button'),
     '.path-count': new MockElement('span'),
     '.path-apply': new MockElement('button'),
-    '.path-cancel': new MockElement('button')
+    '.path-cancel': new MockElement('button'),
+    '.plan-count': new MockElement('span'),
+    '.plan-kind': Object.assign(new MockElement('select'), { value: 'regular' }),
+    '.plan-single': Object.assign(new MockElement('input'), { checked: false }),
+    '.plan-single-label': new MockElement('span'),
+    '.plan-design': Object.assign(new MockElement('select'), { value: '160' }),
+    '.plan-ramp': Object.assign(new MockElement('input'), { checked: true }),
+    '.plan-erase': Object.assign(new MockElement('input'), { checked: false }),
+    '.plan-summary': new MockElement('p'),
+    '.plan-warning': new MockElement('p'),
+    '.plan-commit': new MockElement('button'),
+    '.plan-repreview': new MockElement('button'),
+    '.plan-cancel': new MockElement('button')
   };
 
   const shadow = Object.assign(new MockElement('#shadow-root'), {
@@ -253,12 +268,26 @@ function setup(opts = {}) {
     }
   };
 
+  const timers = new Map();
+  let nextTimerId = 1;
   const ctx = {
     window: windowObj,
     document: documentObj,
     confirm: () => { confirmations += 1; return accept; },
     setInterval() { throw new Error('unexpected wait'); },
     clearInterval() {},
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    Promise,
+    Uint8Array,
+    Float32Array,
+    Float64Array,
     WeakSet,
     Set,
     Map,
@@ -267,10 +296,12 @@ function setup(opts = {}) {
     String,
     Array,
     Object,
+    JSON,
     Error
   };
   vm.createContext(ctx);
   vm.runInContext(geomSource, ctx);
+  vm.runInContext(planSource, ctx);
   vm.runInContext(uiSource, ctx);
   vm.runInContext(sketchSource, ctx);
 
@@ -364,7 +395,13 @@ function setup(opts = {}) {
     setScale(s) { scale = s; },
     marks: () => marks,
     confirmations: () => confirmations,
-    reject() { accept = false; }
+    reject() { accept = false; },
+    fireAllTimeouts() {
+      const list = Array.from(timers.entries());
+      timers.clear();
+      for (const [, t] of list) t.fn();
+    },
+    pendingTimeoutCount: () => timers.size
   };
 }
 
@@ -1003,4 +1040,568 @@ test('MOD regression: missing/throwing/refusing API prevents new strokes, active
     assert.equal(t.fields['.multi-count'].textContent, '2 点');
     assert.equal(t.confirmations(), 1);
   }
+});
+
+// ============================================================================
+// TW-000017: Plan-line conversion unit & DOM/API mock regression tests
+// ============================================================================
+
+async function flushMicrotasks(rounds = 8) {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+}
+
+function attachMockTwPlanApi(t, opts = {}) {
+  const M_PER_DEG = 111195;
+  let anchorState = { version: 1, originX: 0, originY: 0 };
+  const worldState = {
+    version: 1,
+    edges: [{ id: 'e1' }],
+    nodes: new Map([['n1', {}]]),
+    save: { stations: [{ id: 'st1' }], lines: [{ id: 'l1' }] }
+  };
+  let frameNo = 100;
+  const previewCalls = [];
+  const editCalls = [];
+  let dropCount = 0;
+
+  function lngLatToPack(lng, lat) {
+    return [lng * M_PER_DEG, lat * M_PER_DEG];
+  }
+  function packToLocal(x, y, a) {
+    return [x - a.originX, y - a.originY];
+  }
+  function toLngLat(localX, localY, a) {
+    return [(localX + a.originX) / M_PER_DEG, (localY + a.originY) / M_PER_DEG];
+  }
+
+  function defaultPreviewHandler(ask, cb) {
+    const a = { ...anchorState };
+    const allPack = [
+      [ask.from.x, ask.from.y],
+      ...ask.pis.map(p => [p.x, p.y]),
+      [ask.to.x, ask.to.y]
+    ];
+    const pts = [];
+    for (let i = 0; i < allPack.length; i++) {
+      const [lx, ly] = packToLocal(allPack[i][0], allPack[i][1], a);
+      const h = opts.heights && opts.heights[i] !== undefined ? opts.heights[i] : 0;
+      pts.push(lx, ly, h);
+    }
+    const marks = [];
+    if (opts.flatMarkPack) {
+      const [mx, my] = packToLocal(opts.flatMarkPack[0], opts.flatMarkPack[1], a);
+      marks.push(mx, my, opts.flatMarkCode !== undefined ? opts.flatMarkCode : 0.1);
+    }
+    cb({
+      ok: true,
+      cost: 12000,
+      lengthM: 500,
+      issues: [],
+      pts: new Float32Array(pts),
+      marks: new Float32Array(marks),
+      anchor: a
+    });
+  }
+
+  t.window.tw.lngLatToPack = lngLatToPack;
+  t.window.tw.toLngLat = toLngLat;
+  t.window.tw.anchor = () => ({ ...anchorState });
+  t.window.tw.frame = () => frameNo;
+  t.window.tw.world = { peek: () => worldState };
+  t.window.tw.client = {
+    preview(ask, cb) {
+      previewCalls.push({ ask, cb });
+      if (opts.onPreview) {
+        return opts.onPreview(ask, cb, { anchorState, packToLocal, previewCalls });
+      }
+      defaultPreviewHandler(ask, cb);
+    },
+    dropPreview() {
+      dropCount += 1;
+    },
+    edit(payload) {
+      editCalls.push(payload);
+      if (opts.onEdit) return opts.onEdit(payload, editCalls);
+      return { ok: true };
+    }
+  };
+
+  return {
+    previewCalls,
+    editCalls,
+    dropCount: () => dropCount,
+    worldState,
+    setAnchor(next) { anchorState = { ...anchorState, ...next }; },
+    setFrame(f) { frameNo = f; },
+    packToLocal,
+    lngLatToPack
+  };
+}
+
+test('TW-000017 unit: manifest v0.3.0 load order and 4 track kinds RouteAsk contract', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.version, '0.3.0');
+  const scripts = manifest.content_scripts[0].js;
+  assert.ok(scripts.includes('plan.js'));
+  assert.ok(scripts.indexOf('plan.js') < scripts.indexOf('sketch.js'));
+
+  assert.equal(planMod.designRadiusMeters(160), Math.ceil((160 / 3.6) ** 2 / 1.1));
+  assert.equal(planMod.designRadiusMeters(320), Math.ceil((320 / 3.6) ** 2 / 1.1));
+
+  const dummyPack = (lng, lat) => [lng * 1000, lat * 1000];
+  const pts = [[0, 0], [0.005, 0], [0.01, 0]];
+
+  // Regular: double default, single toggleable
+  const regDefault = planMod.buildRouteAsk(pts, { kind: 'regular' }, dummyPack);
+  assert.equal(regDefault.hsr, false);
+  assert.equal(regDefault.tram, false);
+  assert.equal(regDefault.busway, false);
+  assert.equal(regDefault.street, false);
+  assert.equal(regDefault.single, false);
+  assert.equal(regDefault.quad, false);
+  assert.equal(regDefault.through, false);
+  assert.equal(regDefault.design, 160);
+  assert.equal(regDefault.ramp, true);
+  assert.deepEqual(regDefault.from, { kind: 'free', x: 0, y: 0, level: 0 });
+  assert.deepEqual(regDefault.to, { kind: 'free', x: 10, y: 0, level: 0 });
+  assert.deepEqual(regDefault.pis, [{ x: 5, y: 0, level: 0 }]);
+
+  const regSingle = planMod.buildRouteAsk(pts, { kind: 'regular', single: true, design: 100, ramp: false }, dummyPack);
+  assert.equal(regSingle.single, true);
+  assert.equal(regSingle.design, 100);
+  assert.equal(regSingle.ramp, false);
+
+  // Tram: single toggleable, tram:true, street:false
+  const tramSingle = planMod.buildRouteAsk(pts, { kind: 'tram', single: true, design: 50 }, dummyPack);
+  assert.equal(tramSingle.tram, true);
+  assert.equal(tramSingle.street, false);
+  assert.equal(tramSingle.single, true);
+  assert.equal(tramSingle.design, 50);
+
+  // HSR: single forced false even if requested true
+  const hsrAsk = planMod.buildRouteAsk(pts, { kind: 'hsr', single: true, design: 250 }, dummyPack);
+  assert.equal(hsrAsk.hsr, true);
+  assert.equal(hsrAsk.single, false);
+  assert.equal(hsrAsk.design, 250);
+
+  // BRT (busway): single forced false, busway:true, street:false
+  const brtAsk = planMod.buildRouteAsk(pts, { kind: 'busway', single: true, design: 40 }, dummyPack);
+  assert.equal(brtAsk.busway, true);
+  assert.equal(brtAsk.street, false);
+  assert.equal(brtAsk.single, false);
+  assert.equal(brtAsk.design, 40);
+});
+
+test('TW-000017 unit: path orientation, closed loop stop, RDP/adaptive subdivision, bidirectional error, and marks check', () => {
+  // Two strokes with reversed second stroke align cleanly
+  const s1 = { id: 'a', colour: '#ff5349', geometry: [[0, 0], [0.002, 0]] };
+  const s2 = { id: 'b', colour: '#ff5349', geometry: [[0.004, 0], [0.00201, 0]] };
+  const assembled = planMod.assembleOrderedPath([s1, s2], ['a', 'b']);
+  assert.equal(assembled.isClosedLoop, false);
+  assert.equal(assembled.isTooShort, false);
+  assert.ok(assembled.points[0][0] < 0.0001);
+  assert.ok(assembled.points[assembled.points.length - 1][0] > 0.0039);
+
+  // Closed loop (<10m start-end) is detected
+  const loop = {
+    id: 'loop-1',
+    colour: '#ff5349',
+    geometry: [[0, 0], [0.002, 0], [0.002, 0.002], [0, 0.002], [0.00002, 0.00002]]
+  };
+  const loopRes = planMod.assembleOrderedPath([loop], ['loop-1']);
+  assert.equal(loopRes.isClosedLoop, true);
+
+  // Bidirectional error catches large shortcuts (reverse distance)
+  const uShape = [[0, 0], [0, 0.002], [0.002, 0.002], [0.002, 0]];
+  const shortcut = [[0, 0], [0.002, 0]];
+  const biErr = planMod.measureBidirectionalErrorM(uShape, shortcut);
+  assert.ok(biErr.maxErrorM > 150, `expected >150m error for U-shape shortcut, got ${biErr.maxErrorM}`);
+
+  // Approximate curved path stays within MAX_PIS and converges
+  const curvePts = [];
+  for (let i = 0; i <= 120; i++) {
+    const t = i / 120;
+    curvePts.push([t * 0.02, Math.sin(t * Math.PI * 2) * 0.003]);
+  }
+  const approx = planMod.approximatePathToControlPoints(curvePts, { kind: 'regular', design: 120 });
+  assert.ok(approx.controlGeoPts.length >= 2);
+  assert.ok(approx.controlGeoPts.length - 2 <= planMod.MAX_PIS);
+  assert.ok(approx.rounds <= planMod.MAX_REFINE_ROUNDS);
+
+  // Marks inspection: code < 0.5 blocks only when ramp is true
+  const marks = [{ lng: 0.001, lat: 0, code: 0.1 }, { lng: 0.002, lat: 0, code: 1.0 }];
+  const rampOn = planMod.inspectPreviewMarks(marks, true);
+  assert.equal(rampOn.blocked, true);
+  assert.equal(rampOn.count, 1);
+  const rampOff = planMod.inspectPreviewMarks(marks, false);
+  assert.equal(rampOff.blocked, false);
+  assert.equal(rampOff.count, 1);
+});
+
+test('TW-000017 mock: 4 track kinds preview->single edit commit, original preservation by default, optional erase with Undo', async () => {
+  const t = setup();
+  const twMock = attachMockTwPlanApi(t, { heights: [0, 8, -6] });
+  t.fields['.toggle'].fire('click');
+
+  // Draw a straight horizontal stroke (~5.5km in mock projection: 0.05 deg)
+  drawLine(t, 20, 40, 70, 40);
+  assert.equal(committedLines(t).length, 1);
+
+  t.toolBtns['plan-convert'].fire('click');
+
+  // Test Tram with single track enabled
+  t.fields['.plan-kind'].value = 'tram';
+  t.fields['.plan-kind'].fire('change', { target: t.fields['.plan-kind'] });
+  assert.equal(t.fields['.plan-single'].disabled, false);
+  t.fields['.plan-single'].checked = true;
+  t.fields['.plan-single'].fire('change', { target: t.fields['.plan-single'] });
+
+  // Click stroke to preview
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 40, clientY: 40 });
+  await flushMicrotasks();
+
+  assert.equal(twMock.previewCalls.length, 1);
+  assert.equal(twMock.previewCalls[0].ask.tram, true);
+  assert.equal(twMock.previewCalls[0].ask.single, true);
+  assert.equal(t.fields['.plan-commit'].disabled, false);
+
+  // Height-band preview polylines rendered
+  const previewLines = t.svg.children.filter(c => c.attrs['data-role'] === 'plan-preview');
+  assert.ok(previewLines.length >= 1);
+
+  // Commit once: original stroke preserved by default (eraseOriginal is false)
+  t.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+  assert.equal(twMock.editCalls.length, 1);
+  assert.equal(twMock.editCalls[0].op, 'route');
+  assert.equal(twMock.editCalls[0].tram, true);
+  assert.equal(twMock.editCalls[0].single, true);
+  assert.equal(committedLines(t).length, 1);
+
+  // Switch to BRT (busway): single must be forced false & disabled
+  t.fields['.plan-kind'].value = 'busway';
+  t.fields['.plan-kind'].fire('change', { target: t.fields['.plan-kind'] });
+  assert.equal(t.fields['.plan-single'].disabled, true);
+  assert.equal(t.fields['.plan-single'].checked, false);
+
+  // Enable eraseOriginal, re-select, commit, then Undo restores original stroke
+  t.fields['.plan-erase'].checked = true;
+  t.fields['.plan-erase'].fire('change', { target: t.fields['.plan-erase'] });
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 40, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, false);
+  t.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+
+  assert.equal(twMock.editCalls.length, 2);
+  assert.equal(twMock.editCalls[1].busway, true);
+  assert.equal(twMock.editCalls[1].street, false);
+  assert.equal(twMock.editCalls[1].single, false);
+  assert.equal(committedLines(t).length, 0);
+
+  // Undo restores the erased original stroke in one step
+  t.fields['.undo'].fire('click');
+  assert.equal(committedLines(t).length, 1);
+});
+
+test('TW-000017 mock: real PreviewAnswer.pts error triggers adaptive re-preview and blocks commit if non-convergent', async () => {
+  // Case A: First preview returns a shortcut far from original; second preview follows PIs closely -> converges
+  const t1 = setup();
+  let callIdx = 0;
+  const tw1 = attachMockTwPlanApi(t1, {
+    onPreview(ask, cb, { anchorState, packToLocal }) {
+      callIdx += 1;
+      const a = { ...anchorState };
+      if (callIdx === 1) {
+        // Return a bad shortcut shifted north by 500m
+        const p0 = packToLocal(ask.from.x, ask.from.y, a);
+        const p1 = packToLocal(ask.to.x, ask.to.y, a);
+        cb({
+          ok: true,
+          cost: 1000,
+          lengthM: 200,
+          issues: [],
+          pts: new Float32Array([p0[0], p0[1], 0, (p0[0] + p1[0]) * 0.5, p0[1] + 500, 0, p1[0], p1[1], 0]),
+          marks: new Float32Array([])
+        });
+        return;
+      }
+      // Second call follows from -> pis -> to accurately
+      const pts = [];
+      const seq = [[ask.from.x, ask.from.y], ...ask.pis.map(p => [p.x, p.y]), [ask.to.x, ask.to.y]];
+      for (const [px, py] of seq) {
+        const [lx, ly] = packToLocal(px, py, a);
+        pts.push(lx, ly, 0);
+      }
+      cb({ ok: true, cost: 1500, lengthM: 300, issues: [], pts: new Float32Array(pts), marks: new Float32Array([]) });
+    }
+  });
+  t1.fields['.toggle'].fire('click');
+  t1.toolBtns.polyline.fire('click');
+  t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 20, clientY: 40 });
+  t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 40, clientY: 40 });
+  t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 60, clientY: 40 });
+  t1.fields['.multi-commit'].fire('click');
+
+  t1.toolBtns['plan-convert'].fire('click');
+  t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 40, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(tw1.previewCalls.length, 2);
+  assert.equal(t1.fields['.plan-commit'].disabled, false);
+
+  // Case B: Preview ALWAYS returns a 500m-off shortcut -> blocks commit and draws red problem marker
+  const t2 = setup();
+  attachMockTwPlanApi(t2, {
+    onPreview(ask, cb, { anchorState, packToLocal }) {
+      const a = { ...anchorState };
+      const p0 = packToLocal(ask.from.x, ask.from.y, a);
+      const p1 = packToLocal(ask.to.x, ask.to.y, a);
+      cb({
+        ok: true,
+        cost: 1000,
+        lengthM: 200,
+        issues: [],
+        pts: new Float32Array([p0[0], p0[1], 0, (p0[0] + p1[0]) * 0.5, p0[1] + 500, 0, p1[0], p1[1], 0]),
+        marks: new Float32Array([])
+      });
+    }
+  });
+  t2.fields['.toggle'].fire('click');
+  drawLine(t2, 20, 40, 80, 40);
+  t2.toolBtns['plan-convert'].fire('click');
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(t2.fields['.plan-commit'].disabled, true);
+  assert.match(t2.fields['.plan-warning'].textContent, /許容値/);
+  const problemMarkers = t2.svg.children.filter(c => c.attrs['data-role'] === 'plan-problem-marker');
+  assert.equal(problemMarkers.length, 1);
+});
+
+test('TW-000017 mock: ramp ON blocks flat crossing fallback with red marker; ramp OFF allows commit with warning', async () => {
+  const t = setup();
+  const twMock = attachMockTwPlanApi(t, {
+    flatMarkPack: [4000, 2000],
+    flatMarkCode: 0.1
+  });
+  t.fields['.toggle'].fire('click');
+  drawLine(t, 20, 40, 80, 40);
+  t.toolBtns['plan-convert'].fire('click');
+
+  // Default ramp is ON -> blocked!
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+  assert.match(t.fields['.plan-warning'].textContent, /平面交差/);
+  assert.equal(t.svg.children.filter(c => c.attrs['data-role'] === 'plan-problem-marker').length, 1);
+
+  // Switch ramp OFF -> re-preview runs and allows commit with crossing notice marker
+  t.fields['.plan-ramp'].checked = false;
+  t.fields['.plan-ramp'].fire('change', { target: t.fields['.plan-ramp'] });
+  await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, false);
+  assert.match(t.fields['.plan-warning'].textContent, /注意/);
+  assert.equal(t.svg.children.filter(c => c.attrs['data-role'] === 'plan-crossing-marker').length, 1);
+
+  t.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+  assert.equal(twMock.editCalls.length, 1);
+  assert.equal(twMock.editCalls[0].ramp, false);
+});
+
+test('TW-000017 mock: closed loop stops before preview; Geom:RadiusTooSmall retries at most twice then blocks', async () => {
+  const t = setup();
+  const twMock = attachMockTwPlanApi(t);
+  t.fields['.toggle'].fire('click');
+  t.toolBtns.polyline.fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 20, clientY: 40 });
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 60, clientY: 40 });
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 60, clientY: 80 });
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 20, clientY: 40 });
+  t.fields['.multi-commit'].fire('click');
+
+  t.toolBtns['plan-convert'].fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 40, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(twMock.previewCalls.length, 0);
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+  assert.match(t.fields['.plan-warning'].textContent, /閉ループ/);
+  assert.equal(committedLines(t).length, 1);
+
+  // Geom:RadiusTooSmall retry cap (max 2 retries => max 3 calls)
+  const t2 = setup();
+  const tw2 = attachMockTwPlanApi(t2, {
+    onPreview(_ask, cb) {
+      cb({ ok: false, issues: ['Geom:RadiusTooSmall'], pts: [], marks: [] });
+    }
+  });
+  t2.fields['.toggle'].fire('click');
+  t2.toolBtns.polyline.fire('click');
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 20, clientY: 40 });
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 40, clientY: 80 });
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 60, clientY: 40 });
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 80, clientY: 80 });
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 100, clientY: 40 });
+  t2.fields['.multi-commit'].fire('click');
+
+  t2.toolBtns['plan-convert'].fire('click');
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 30, clientY: 60 });
+  await flushMicrotasks();
+  assert.equal(tw2.previewCalls.length, 3);
+  assert.equal(t2.fields['.plan-commit'].disabled, true);
+});
+
+test('TW-000017 mock: stale preview discarded, timeout calls dropPreview, anchor shift preserves SVG reprojection', async () => {
+  const t = setup();
+  const pending = [];
+  const twMock = attachMockTwPlanApi(t, {
+    onPreview(ask, cb, helpers) {
+      pending.push({ ask, cb, helpers });
+    }
+  });
+  t.fields['.toggle'].fire('click');
+  drawLine(t, 20, 40, 80, 40);
+  t.toolBtns['plan-convert'].fire('click');
+
+  // Start preview #1
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+
+  // Change speed before #1 completes -> starts preview #2 and drops #1
+  t.fields['.plan-design'].value = '100';
+  t.fields['.plan-design'].fire('change', { target: t.fields['.plan-design'] });
+  await flushMicrotasks();
+  assert.equal(pending.length, 2);
+  assert.ok(twMock.dropCount() >= 1);
+
+  // Stale #1 resolves late -> must be ignored!
+  const stale = pending[0];
+  stale.cb({
+    ok: true,
+    cost: 99999,
+    lengthM: 100,
+    issues: [],
+    pts: new Float32Array([stale.ask.from.x, stale.ask.from.y, 0, stale.ask.to.x, stale.ask.to.y, 0]),
+    marks: new Float32Array([])
+  });
+  await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+
+  // Now #2 resolves with current anchor -> ready to commit
+  const fresh = pending[1];
+  const a2 = { ...fresh.helpers.anchorState };
+  const p0 = fresh.helpers.packToLocal(fresh.ask.from.x, fresh.ask.from.y, a2);
+  const p1 = fresh.helpers.packToLocal(fresh.ask.to.x, fresh.ask.to.y, a2);
+  fresh.cb({
+    ok: true,
+    cost: 5000,
+    lengthM: 300,
+    issues: [],
+    pts: new Float32Array([p0[0], p0[1], 0, p1[0], p1[1], 0]),
+    marks: new Float32Array([])
+  });
+  await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, false);
+
+  const beforePts = t.svg.children.find(c => c.attrs['data-role'] === 'plan-preview').attrs.points;
+  // Mutate anchor far away (simulating far pan anchor().version change) and fire map move
+  twMock.setAnchor({ version: 99, originX: 500000, originY: -300000 });
+  t.fireMapEvent('move');
+  const afterPts = t.svg.children.find(c => c.attrs['data-role'] === 'plan-preview').attrs.points;
+  assert.equal(afterPts, beforePts);
+
+  // Timeout test: trigger re-preview and fire 8000ms timeout
+  const dropsBefore = twMock.dropCount();
+  t.fields['.plan-repreview'].fire('click');
+  await flushMicrotasks();
+  assert.equal(t.pendingTimeoutCount(), 1);
+  t.fireAllTimeouts();
+  await flushMicrotasks();
+  assert.ok(twMock.dropCount() > dropsBefore);
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+  assert.match(t.fields['.plan-warning'].textContent, /タイムアウト/);
+  assert.equal(committedLines(t).length, 1);
+});
+
+test('TW-000017 mock: world.version change blocks commit, double-click prevents double edit, edit failure & missing API preserve strokes', async () => {
+  // 1. World version change blocks commit without calling client.edit
+  const t = setup();
+  const twMock = attachMockTwPlanApi(t);
+  t.fields['.toggle'].fire('click');
+  drawLine(t, 20, 40, 80, 40);
+  t.toolBtns['plan-convert'].fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, false);
+
+  twMock.worldState.version += 1;
+  t.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+  assert.equal(twMock.editCalls.length, 0);
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+  assert.match(t.fields['.plan-warning'].textContent, /再プレビュー/);
+
+  // 2. Rapid double-click on commit sends client.edit only once
+  let resolveEdit;
+  const t2 = setup();
+  const tw2 = attachMockTwPlanApi(t2, {
+    onEdit() {
+      return new Promise(resolve => { resolveEdit = resolve; });
+    }
+  });
+  t2.fields['.toggle'].fire('click');
+  drawLine(t2, 20, 40, 80, 40);
+  t2.toolBtns['plan-convert'].fire('click');
+  t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  t2.fields['.plan-commit'].fire('click');
+  t2.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+  assert.equal(tw2.editCalls.length, 1);
+  resolveEdit({ ok: true });
+  await flushMicrotasks();
+
+  // 3. Edit failure & markModded failure preserve strokes untouched even when eraseOriginal is ON
+  const t3 = setup();
+  attachMockTwPlanApi(t3, {
+    onEdit() { return Promise.reject(new Error('sim rejected')); }
+  });
+  t3.fields['.toggle'].fire('click');
+  drawLine(t3, 20, 40, 80, 40);
+  t3.toolBtns['plan-convert'].fire('click');
+  t3.fields['.plan-erase'].checked = true;
+  t3.fields['.plan-erase'].fire('change', { target: t3.fields['.plan-erase'] });
+  t3.dispatchThroughDom(t3.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  t3.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+  assert.equal(committedLines(t3).length, 1);
+  assert.match(t3.fields['.plan-warning'].textContent, /原画は保持/);
+
+  // 4. Missing window.tw.client blocks cleanly and preserves strokes
+  const t4 = setup();
+  t4.fields['.toggle'].fire('click');
+  drawLine(t4, 20, 40, 80, 40);
+  t4.toolBtns['plan-convert'].fire('click');
+  t4.dispatchThroughDom(t4.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(t4.fields['.plan-commit'].disabled, true);
+  assert.match(t4.fields['.plan-warning'].textContent, /API/);
+  assert.equal(committedLines(t4).length, 1);
+
+  // 5. markModded failure before commit blocks edit and preserves strokes
+  const t5 = setup();
+  const tw5 = attachMockTwPlanApi(t5);
+  t5.fields['.toggle'].fire('click');
+  drawLine(t5, 20, 40, 80, 40);
+  t5.toolBtns['plan-convert'].fire('click');
+  t5.dispatchThroughDom(t5.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  t5.window.trainsworld.markModded = () => false;
+  t5.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+  assert.equal(tw5.editCalls.length, 0);
+  assert.equal(committedLines(t5).length, 1);
 });

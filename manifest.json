@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Trainsworld Map Sketch",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Draw geographic planning lines on the Trainsworld map.",
   "content_scripts": [{
     "matches": ["https://anita.garden/trainsworld/*"],
-    "js": ["geometry.js", "ui.js", "sketch.js"],
+    "js": ["geometry.js", "plan.js", "ui.js", "sketch.js"],
     "run_at": "document_idle",
     "world": "MAIN"
   }]

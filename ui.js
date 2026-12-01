@@ -246,6 +246,42 @@
         color: var(--muted, rgba(75, 64, 58, 0.72));
         margin: 0;
       }
+      select {
+        font-family: inherit;
+        font-size: 12px;
+        height: 26px;
+        padding: 0 6px;
+        border-radius: 0;
+        border: 1px solid var(--rule, rgba(75, 64, 58, 0.22));
+        background: var(--bg, #fbf7f0);
+        color: var(--text, #4b403a);
+        width: 100%;
+      }
+      .check-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .check-row input[type="checkbox"] {
+        margin: 0;
+        accent-color: var(--accent, #d9788e);
+      }
+      .plan-summary {
+        margin: 0;
+        font-size: 11px;
+        color: var(--text, #4b403a);
+        line-height: 1.35;
+        white-space: pre-line;
+      }
+      .plan-warning {
+        margin: 0;
+        font-size: 11px;
+        color: var(--bad, #b23a3a);
+        line-height: 1.35;
+        white-space: pre-line;
+      }
       .hidden { display: none !important; }
     `;
   }
@@ -281,6 +317,7 @@
               <button type="button" class="tool-btn" data-tool="curve" aria-pressed="false">曲線</button>
               <button type="button" class="tool-btn" data-tool="eraser" aria-pressed="false">消しゴム</button>
               <button type="button" class="tool-btn" data-tool="same-colour" aria-pressed="false">同色経路消し</button>
+              <button type="button" class="tool-btn" data-tool="plan-convert" aria-pressed="false">計画線変換</button>
             </div>
           </div>
           <div class="section stroke-section hidden">
@@ -311,6 +348,44 @@
               <button type="button" class="path-cancel" disabled>解除</button>
             </div>
           </div>
+          <div class="section plan-section hidden">
+            <div class="label"><span>計画線変換</span><span class="plan-count">0 本</span></div>
+            <div class="label"><span>交通種別</span></div>
+            <select class="plan-kind">
+              <option value="regular">通常鉄道</option>
+              <option value="tram">軌道鉄道</option>
+              <option value="hsr">高速鉄道</option>
+              <option value="busway">BRT（専用走行路）</option>
+            </select>
+            <label class="check-row">
+              <input type="checkbox" class="plan-single">
+              <span class="plan-single-label">単線（既定: 複線）</span>
+            </label>
+            <div class="label"><span>設計速度</span></div>
+            <select class="plan-design">
+              <option value="60">60 km/h</option>
+              <option value="80">80 km/h</option>
+              <option value="100">100 km/h</option>
+              <option value="120">120 km/h</option>
+              <option value="160" selected>160 km/h</option>
+            </select>
+            <p class="hint plan-speed-note">設計速度は曲線半径・勾配の上限設計値であり、最低速度保証ではない。</p>
+            <label class="check-row">
+              <input type="checkbox" class="plan-ramp" checked>
+              <span>立体交差（不成立時は停止）</span>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" class="plan-erase">
+              <span>変換後に原画を消去</span>
+            </label>
+            <p class="plan-summary">線をクリックしてプレビュー</p>
+            <p class="plan-warning hidden"></p>
+            <div class="row">
+              <button type="button" class="plan-commit" disabled>計画線を追加</button>
+              <button type="button" class="plan-repreview" disabled>再プレビュー</button>
+              <button type="button" class="plan-cancel" disabled>解除</button>
+            </div>
+          </div>
           <p class="hint edit-hint hidden">右ドラッグで地図移動 / ホイールでズーム</p>
         </div>
       </div>`;
@@ -335,6 +410,7 @@
       eraserSection: q('.eraser-section'),
       multiSection: q('.multi-section'),
       pathSection: q('.path-section'),
+      planSection: q('.plan-section'),
       editHint: q('.edit-hint'),
       toolBtns: qAll('.tool-btn'),
       swatches: qAll('.swatch'),
@@ -350,7 +426,19 @@
       multiCancel: q('.multi-cancel'),
       pathCount: q('.path-count'),
       pathApply: q('.path-apply'),
-      pathCancel: q('.path-cancel')
+      pathCancel: q('.path-cancel'),
+      planCount: q('.plan-count'),
+      planKind: q('.plan-kind'),
+      planSingle: q('.plan-single'),
+      planSingleLabel: q('.plan-single-label'),
+      planDesign: q('.plan-design'),
+      planRamp: q('.plan-ramp'),
+      planErase: q('.plan-erase'),
+      planSummary: q('.plan-summary'),
+      planWarning: q('.plan-warning'),
+      planCommit: q('.plan-commit'),
+      planRepreview: q('.plan-repreview'),
+      planCancel: q('.plan-cancel')
     };
 
     let collapsed = false;
@@ -486,6 +574,7 @@
       setSectionHidden(els.eraserSection, !editing || tool !== 'eraser');
       setSectionHidden(els.multiSection, !editing || (tool !== 'polyline' && tool !== 'curve'));
       setSectionHidden(els.pathSection, !editing || tool !== 'same-colour');
+      setSectionHidden(els.planSection, !editing || tool !== 'plan-convert');
 
       for (const btn of els.toolBtns) {
         const active = btn.getAttribute && btn.getAttribute('data-tool') === tool;
@@ -516,6 +605,64 @@
       if (els.pathCount) els.pathCount.textContent = `${pathCount} 本`;
       if (els.pathApply) els.pathApply.disabled = pathCount < 1;
       if (els.pathCancel) els.pathCancel.disabled = pathCount < 1;
+
+      if (state.plan) {
+        const p = state.plan;
+        const planBusy = p.status === 'previewing' || p.status === 'committing';
+        if (els.planCount) els.planCount.textContent = `${Number(p.selectedCount) || 0} 本`;
+        if (els.planKind) {
+          els.planKind.value = p.kind || 'regular';
+          els.planKind.disabled = p.status === 'committing';
+        }
+        if (els.planSingle) {
+          els.planSingle.checked = !!p.single;
+          els.planSingle.disabled = !p.allowSingle || p.status === 'committing';
+        }
+        if (els.planSingleLabel) {
+          els.planSingleLabel.textContent = p.allowSingle ? '単線（既定: 複線）' : '複線固定（本体仕様）';
+        }
+        if (els.planDesign) {
+          const speeds = Array.isArray(p.designSpeeds) ? p.designSpeeds : [60, 80, 100, 120, 160];
+          const speedsKey = speeds.join(',');
+          if (els.planDesign.getAttribute('data-speeds') !== speedsKey && typeof doc.createElement === 'function' && typeof els.planDesign.replaceChildren === 'function') {
+            const opts = speeds.map(v => {
+              const o = doc.createElement('option');
+              o.value = String(v);
+              o.textContent = `${v} km/h`;
+              return o;
+            });
+            els.planDesign.replaceChildren(...opts);
+            els.planDesign.setAttribute('data-speeds', speedsKey);
+          }
+          els.planDesign.value = String(p.design || speeds[speeds.length - 1]);
+          els.planDesign.disabled = p.status === 'committing';
+        }
+        if (els.planRamp) {
+          els.planRamp.checked = !!p.ramp;
+          els.planRamp.disabled = p.status === 'committing';
+        }
+        if (els.planErase) {
+          els.planErase.checked = !!p.eraseOriginal;
+          els.planErase.disabled = p.status === 'committing';
+        }
+        if (els.planSummary) {
+          els.planSummary.textContent = p.summaryText || '線をクリックしてプレビュー';
+        }
+        if (els.planWarning) {
+          const warn = p.warningText || '';
+          els.planWarning.textContent = warn;
+          setSectionHidden(els.planWarning, !warn);
+        }
+        if (els.planCommit) {
+          els.planCommit.disabled = p.status !== 'ready_to_commit';
+        }
+        if (els.planRepreview) {
+          els.planRepreview.disabled = planBusy || (Number(p.selectedCount) || 0) < 1;
+        }
+        if (els.planCancel) {
+          els.planCancel.disabled = p.status === 'committing' || ((Number(p.selectedCount) || 0) < 1 && p.status === 'idle');
+        }
+      }
 
       reposition();
     }
