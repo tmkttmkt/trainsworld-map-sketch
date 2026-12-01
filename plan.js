@@ -887,21 +887,6 @@
     return null;
   }
 
-  function serializeFrame(val) {
-    if (val === null || val === undefined) return null;
-    if (typeof val !== 'object') return val;
-    try {
-      const keys = Object.keys(val).sort();
-      const parts = [];
-      for (const k of keys) {
-        parts.push(`${JSON.stringify(k)}:${JSON.stringify(val[k])}`);
-      }
-      return `{${parts.join(',')}}`;
-    } catch (_) {
-      return String(val);
-    }
-  }
-
   function computePlanFingerprint({ tw, strokes, strokeIds, config }) {
     const norm = normalizePlanConfig(config);
     let world = null;
@@ -915,7 +900,11 @@
     let frameVal = null;
     if (tw && typeof tw.frame === 'function') {
       try {
-        frameVal = serializeFrame(tw.frame());
+        const frame = tw.frame();
+        // Snapshot values: frame() may return either a fresh or a mutable object.
+        frameVal = frame && typeof frame === 'object'
+          ? { kind: frame.kind, lon: frame.lon, lat: frame.lat }
+          : frame;
       } catch (_) {
         frameVal = null;
       }
@@ -934,6 +923,13 @@
     };
   }
 
+  function framesMatch(a, b) {
+    if (a && b && typeof a === 'object' && typeof b === 'object') {
+      return a.kind === b.kind && a.lon === b.lon && a.lat === b.lat;
+    }
+    return a === b;
+  }
+
   function fingerprintsMatch(a, b) {
     if (!a || !b) return { match: false, diffs: ['missing'] };
     const keys = [
@@ -942,7 +938,8 @@
     ];
     const diffs = [];
     for (const k of keys) {
-      if (a[k] !== b[k]) diffs.push(k);
+      const equal = k === 'frame' ? framesMatch(a[k], b[k]) : a[k] === b[k];
+      if (!equal) diffs.push(k);
     }
     return { match: diffs.length === 0, diffs };
   }
