@@ -887,6 +887,21 @@
     return null;
   }
 
+  function serializeFrame(val) {
+    if (val === null || val === undefined) return null;
+    if (typeof val !== 'object') return val;
+    try {
+      const keys = Object.keys(val).sort();
+      const parts = [];
+      for (const k of keys) {
+        parts.push(`${JSON.stringify(k)}:${JSON.stringify(val[k])}`);
+      }
+      return `{${parts.join(',')}}`;
+    } catch (_) {
+      return String(val);
+    }
+  }
+
   function computePlanFingerprint({ tw, strokes, strokeIds, config }) {
     const norm = normalizePlanConfig(config);
     let world = null;
@@ -900,7 +915,7 @@
     let frameVal = null;
     if (tw && typeof tw.frame === 'function') {
       try {
-        frameVal = tw.frame();
+        frameVal = serializeFrame(tw.frame());
       } catch (_) {
         frameVal = null;
       }

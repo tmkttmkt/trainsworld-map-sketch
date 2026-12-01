@@ -69,7 +69,8 @@
   });
   let planState = 'idle'; // 'idle' | 'previewing' | 'ready_to_commit' | 'blocked_preview' | 'committing'
   let planPreviewGen = 0;
-  let planTimeoutId = null;
+  let planPreviewReqSeq = 0;
+  let activePlanReq = null;
   let planSelectedIds = [];
   let planAssembled = null;
   let planRouteAsk = null;
@@ -436,10 +437,11 @@
     } catch (_) {}
   }
 
-  function clearPlanTimer() {
-    if (planTimeoutId !== null) {
-      clearTimeout(planTimeoutId);
-      planTimeoutId = null;
+  function cancelActivePlanPreview() {
+    if (activePlanReq) {
+      const req = activePlanReq;
+      activePlanReq = null;
+      req.cancel();
     }
   }
 
@@ -447,7 +449,7 @@
     const dropRemote = options.dropRemote !== false;
     const keepSelection = !!options.keepSelection;
     planPreviewGen += 1;
-    clearPlanTimer();
+    cancelActivePlanPreview();
     if (dropRemote) dropRemotePreview();
     planState = 'idle';
     planRouteAsk = null;
@@ -477,17 +479,54 @@
 
   function requestSinglePreview(tw, routeAsk, gen) {
     return new Promise((resolve, reject) => {
+      const reqId = ++planPreviewReqSeq;
       let settled = false;
+      let localTimerId = null;
+
+      function clearOwnTimer() {
+        if (localTimerId !== null) {
+          clearTimeout(localTimerId);
+          localTimerId = null;
+        }
+      }
+
       function finish(fn, arg) {
         if (settled) return;
         settled = true;
-        clearPlanTimer();
+        clearOwnTimer();
+        if (activePlanReq && activePlanReq.reqId === reqId) {
+          activePlanReq = null;
+        }
         fn(arg);
       }
 
-      clearPlanTimer();
-      planTimeoutId = setTimeout(() => {
-        if (gen === planPreviewGen) dropRemotePreview();
+      if (activePlanReq && activePlanReq.reqId !== reqId) {
+        const prev = activePlanReq;
+        activePlanReq = null;
+        prev.cancel();
+      }
+
+      if (gen !== planPreviewGen) {
+        finish(resolve, { stale: true });
+        return;
+      }
+
+      activePlanReq = {
+        reqId,
+        gen,
+        cancel() {
+          finish(resolve, { stale: true });
+        }
+      };
+
+      localTimerId = setTimeout(() => {
+        localTimerId = null;
+        if (settled) return;
+        if (gen !== planPreviewGen) {
+          finish(resolve, { stale: true });
+          return;
+        }
+        dropRemotePreview();
         finish(reject, {
           code: 'timeout',
           message: 'プレビューがタイムアウトした（8秒）。再プレビューを試すこと。'
@@ -518,10 +557,17 @@
         if (ret && typeof ret.then === 'function') {
           ret.then(
             res => { if (res !== undefined) onAnswer(res); },
-            err => finish(reject, {
-              code: 'error',
-              message: `プレビュー計算でエラーが発生した: ${err && err.message ? err.message : String(err)}`
-            })
+            err => {
+              if (settled) return;
+              if (gen !== planPreviewGen) {
+                finish(resolve, { stale: true });
+                return;
+              }
+              finish(reject, {
+                code: 'error',
+                message: `プレビュー計算でエラーが発生した: ${err && err.message ? err.message : String(err)}`
+              });
+            }
           );
         }
       } catch (err) {
@@ -533,11 +579,35 @@
     });
   }
 
+  function checkPlanFingerprintUnchanged(tw, expectedFp, selectedIds, activeConfig) {
+    const currentFp = planMod.computePlanFingerprint({
+      tw,
+      strokes,
+      strokeIds: selectedIds,
+      config: activeConfig
+    });
+    return planMod.fingerprintsMatch(expectedFp, currentFp);
+  }
+
+  function blockPlanForStateChange(message) {
+    dropRemotePreview();
+    planState = 'blocked_preview';
+    planRouteAsk = null;
+    planPreviewPtsGeo = [];
+    planMarkers = [];
+    planFingerprint = null;
+    planSummaryText = '計算中に状態変化を検知';
+    planWarningText = message || 'プレビュー計算中にゲーム状態・原画・設定が変化したため確定を禁止した。再プレビューを実行すること。';
+    setStatus('計算中に状態変化を検知したため停止。再プレビューが必要。');
+    render();
+    syncUi();
+  }
+
   async function runPlanPreviewForSelection(strokeIds) {
     if (planState === 'committing') return;
     planPreviewGen += 1;
     const myGen = planPreviewGen;
-    clearPlanTimer();
+    cancelActivePlanPreview();
     dropRemotePreview();
 
     planSelectedIds = Array.isArray(strokeIds) ? strokeIds.slice() : [];
@@ -599,6 +669,13 @@
 
     const spec = planMod.getTrackKindSpec(planConfig.kind);
     const activeConfig = planMod.normalizePlanConfig(planConfig);
+    const initialFingerprint = planMod.computePlanFingerprint({
+      tw,
+      strokes,
+      strokeIds: planSelectedIds,
+      config: activeConfig
+    });
+
     planState = 'previewing';
     planSummaryText = `${spec.label}: プレビュー計算中...`;
     setStatus('計画線プレビューを計算中...');
@@ -620,6 +697,12 @@
         const routeAsk = planMod.buildRouteAsk(ctrlGeoPts, activeConfig, tw.lngLatToPack);
         const res = await requestSinglePreview(tw, routeAsk, myGen);
         if (res.stale || myGen !== planPreviewGen) return;
+
+        const midFpCheck = checkPlanFingerprintUnchanged(tw, initialFingerprint, planSelectedIds, activeConfig);
+        if (!midFpCheck.match) {
+          blockPlanForStateChange();
+          return;
+        }
 
         const geoAns = res.geoAnswer;
         lastGeoAnswer = geoAns;
@@ -676,13 +759,13 @@
 
     if (myGen !== planPreviewGen) return;
 
+    const preFinalFpCheck = checkPlanFingerprintUnchanged(tw, initialFingerprint, planSelectedIds, activeConfig);
+    if (!preFinalFpCheck.match) {
+      blockPlanForStateChange();
+      return;
+    }
+
     planPreviewPtsGeo = lastGeoAnswer && Array.isArray(lastGeoAnswer.ptsGeo) ? lastGeoAnswer.ptsGeo : [];
-    planFingerprint = planMod.computePlanFingerprint({
-      tw,
-      strokes,
-      strokeIds: planSelectedIds,
-      config: activeConfig
-    });
 
     if (!lastGeoAnswer || !lastGeoAnswer.ok || planPreviewPtsGeo.length < 2) {
       const issueText = lastGeoAnswer && lastGeoAnswer.issues && lastGeoAnswer.issues.length
@@ -690,6 +773,7 @@
         : '経路を生成できない';
       planState = 'blocked_preview';
       planRouteAsk = null;
+      planFingerprint = null;
       planSummaryText = `${spec.label}: プレビュー不成立`;
       planWarningText = `計画線を生成できないため確定不可（${issueText}）。`;
       setStatus('計画線プレビュー不成立。原画を調整して再プレビューすること。');
@@ -704,6 +788,7 @@
     if (maxErrM > spec.tolM) {
       planState = 'blocked_preview';
       planRouteAsk = null;
+      planFingerprint = null;
       if (lastErrorInfo && lastErrorInfo.worstPointGeo) {
         planMarkers = [{
           lng: lastErrorInfo.worstPointGeo[0],
@@ -724,6 +809,7 @@
     if (marksInfo.blocked) {
       planState = 'blocked_preview';
       planRouteAsk = null;
+      planFingerprint = null;
       planMarkers = marksInfo.flatCrossings.map(m => ({
         lng: m.lng,
         lat: m.lat,
@@ -738,6 +824,13 @@
       return;
     }
 
+    const finalFpCheck = checkPlanFingerprintUnchanged(tw, initialFingerprint, planSelectedIds, activeConfig);
+    if (!finalFpCheck.match) {
+      blockPlanForStateChange();
+      return;
+    }
+
+    planFingerprint = initialFingerprint;
     planState = 'ready_to_commit';
     planRouteAsk = lastRouteAsk;
     planMarkers = marksInfo.flatCrossings.map(m => ({
@@ -768,6 +861,7 @@
     if (!tw) {
       planState = 'blocked_preview';
       planRouteAsk = null;
+      planFingerprint = null;
       planWarningText = '計画線追加APIが利用できないため確定できない。原画は保持されている。';
       render();
       syncUi();
@@ -775,16 +869,11 @@
     }
 
     const activeConfig = planMod.normalizePlanConfig(planConfig);
-    const currentFp = planMod.computePlanFingerprint({
-      tw,
-      strokes,
-      strokeIds: planSelectedIds,
-      config: activeConfig
-    });
-    const fpCheck = planMod.fingerprintsMatch(planFingerprint, currentFp);
+    const fpCheck = checkPlanFingerprintUnchanged(tw, planFingerprint, planSelectedIds, activeConfig);
     if (!fpCheck.match) {
       planState = 'blocked_preview';
       planRouteAsk = null;
+      planFingerprint = null;
       planWarningText = 'プレビュー後にゲーム状態・原画・設定が変化したため確定を中止した。再プレビューを実行すること。';
       setStatus('状態変化を検知したため確定を中止。再プレビューが必要。');
       render();
@@ -798,7 +887,7 @@
 
     planState = 'committing';
     planPreviewGen += 1;
-    clearPlanTimer();
+    cancelActivePlanPreview();
     setStatus('計画線を追加中...');
     syncUi();
 
@@ -806,6 +895,18 @@
       const editResult = await Promise.resolve(tw.client.edit({ op: 'route', ...askToSend }));
       if (editResult === false || (editResult && typeof editResult === 'object' && editResult.ok === false)) {
         throw new Error(editResult && editResult.error ? String(editResult.error) : '計画線追加が拒否された');
+      }
+      if (!editResult || typeof editResult !== 'object' || editResult.ok !== true) {
+        dropRemotePreview();
+        planState = 'blocked_preview';
+        planRouteAsk = null;
+        planFingerprint = null;
+        planSummaryText = '計画線追加の結果不明';
+        planWarningText = '計画線追加の応答が不明（無回答または形式外）だったため成功とみなさず原画を保持した。二重追加を防ぐため地図上の計画線を確認してから必要に応じて再プレビューすること。';
+        setStatus('計画線追加の結果が不明なため原画を保持した。二重送信に注意し地図を確認すること。');
+        render();
+        syncUi();
+        return false;
       }
 
       if (shouldErase && selectedSnapshot.length > 0) {
@@ -835,6 +936,7 @@
     } catch (err) {
       planState = 'blocked_preview';
       planRouteAsk = null;
+      planFingerprint = null;
       planWarningText = `計画線追加に失敗または拒否された（${err && err.message ? err.message : String(err)}）。原画は保持されている。`;
       setStatus('計画線追加に失敗したため原画を保持した。');
       render();

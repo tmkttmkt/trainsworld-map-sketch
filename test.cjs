@@ -1605,3 +1605,213 @@ test('TW-000017 mock: world.version change blocks commit, double-click prevents 
   assert.equal(tw5.editCalls.length, 0);
   assert.equal(committedLines(t5).length, 1);
 });
+
+test('TW-000017 regression: stale response A after B starts does not clear B timeout, and cancel safely settles pending preview', async () => {
+  const t = setup();
+  const pending = [];
+  const twMock = attachMockTwPlanApi(t, {
+    onPreview(ask, cb, helpers) {
+      let rejectPromise;
+      const p = new Promise((_resolve, reject) => { rejectPromise = reject; });
+      pending.push({ ask, cb, helpers, rejectPromise });
+      return p;
+    }
+  });
+  t.fields['.toggle'].fire('click');
+  drawLine(t, 20, 40, 80, 40);
+  t.toolBtns['plan-convert'].fire('click');
+
+  // Start preview A
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+  assert.equal(t.pendingTimeoutCount(), 1);
+
+  // Start preview B before A responds -> cancels A's timer and starts B's own timer
+  t.fields['.plan-design'].value = '100';
+  t.fields['.plan-design'].fire('change', { target: t.fields['.plan-design'] });
+  await flushMicrotasks();
+  assert.equal(pending.length, 2);
+  assert.equal(t.pendingTimeoutCount(), 1);
+
+  // Delayed response from stale A arrives AFTER B started (both callback & late rejection)
+  const reqA = pending[0];
+  reqA.cb({
+    ok: true,
+    cost: 1000,
+    lengthM: 200,
+    issues: [],
+    pts: new Float32Array([reqA.ask.from.x, reqA.ask.from.y, 0, reqA.ask.to.x, reqA.ask.to.y, 0]),
+    marks: new Float32Array([])
+  });
+  reqA.rejectPromise(new Error('late stale rejection'));
+  await flushMicrotasks();
+
+  // B's timer MUST still be active and commit must still be disabled
+  assert.equal(t.pendingTimeoutCount(), 1);
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+
+  // B never responds -> B's timeout fires cleanly and calls dropPreview
+  const dropsBefore = twMock.dropCount();
+  t.fireAllTimeouts();
+  await flushMicrotasks();
+  assert.equal(t.pendingTimeoutCount(), 0);
+  assert.ok(twMock.dropCount() > dropsBefore);
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+  assert.match(t.fields['.plan-warning'].textContent, /タイムアウト/);
+  assert.equal(committedLines(t).length, 1);
+
+  // Cancel while preview C is in-flight clears timer and ignores delayed C response
+  t.fields['.plan-repreview'].fire('click');
+  await flushMicrotasks();
+  assert.equal(pending.length, 3);
+  assert.equal(t.pendingTimeoutCount(), 1);
+
+  t.fields['.plan-cancel'].fire('click');
+  await flushMicrotasks();
+  assert.equal(t.pendingTimeoutCount(), 0);
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+
+  const reqC = pending[2];
+  reqC.cb({
+    ok: true,
+    cost: 1000,
+    lengthM: 200,
+    issues: [],
+    pts: new Float32Array([reqC.ask.from.x, reqC.ask.from.y, 0, reqC.ask.to.x, reqC.ask.to.y, 0]),
+    marks: new Float32Array([])
+  });
+  await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+});
+
+test('TW-000017 regression: mid-preview world/frame change blocks commit instead of re-approving, and {kind,lon,lat} frame compares by value', async () => {
+  // Unit: {kind, lon, lat} object returned freshly each call compares equal by value
+  const fakeTw = {
+    world: { peek: () => ({ version: 3, edges: [], nodes: new Map(), save: { stations: [], lines: [] } }) },
+    frame: () => ({ kind: 'mercator', lon: 132.455, lat: 34.385 })
+  };
+  const sampleStrokes = [{ id: 's1', colour: '#ff5349', geometry: [[0, 0], [0.01, 0]] }];
+  const fp1 = planMod.computePlanFingerprint({ tw: fakeTw, strokes: sampleStrokes, strokeIds: ['s1'], config: { kind: 'regular' } });
+  const fp2 = planMod.computePlanFingerprint({ tw: fakeTw, strokes: sampleStrokes, strokeIds: ['s1'], config: { kind: 'regular' } });
+  assert.equal(planMod.fingerprintsMatch(fp1, fp2).match, true);
+
+  fakeTw.frame = () => ({ kind: 'mercator', lon: 135.502, lat: 34.693 });
+  const fp3 = planMod.computePlanFingerprint({ tw: fakeTw, strokes: sampleStrokes, strokeIds: ['s1'], config: { kind: 'regular' } });
+  const diffRes = planMod.fingerprintsMatch(fp1, fp3);
+  assert.equal(diffRes.match, false);
+  assert.ok(diffRes.diffs.includes('frame'));
+
+  // Mock A: world.version changes WHILE preview is in-flight -> must block and require re-preview
+  const t1 = setup();
+  const pending1 = [];
+  const tw1 = attachMockTwPlanApi(t1, {
+    onPreview(ask, cb, helpers) {
+      pending1.push({ ask, cb, helpers });
+    }
+  });
+  // Return fresh {kind, lon, lat} object on every tw.frame() call like main.ts:1023
+  let currentFrame = { kind: 'local', lon: 132.455, lat: 34.385 };
+  t1.window.tw.frame = () => ({ ...currentFrame });
+
+  t1.fields['.toggle'].fire('click');
+  drawLine(t1, 20, 40, 80, 40);
+  t1.toolBtns['plan-convert'].fire('click');
+  t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(pending1.length, 1);
+
+  // World mutates mid-preview before callback arrives
+  tw1.worldState.version += 1;
+  const p1 = pending1[0];
+  const a1 = { ...p1.helpers.anchorState };
+  const s0 = p1.helpers.packToLocal(p1.ask.from.x, p1.ask.from.y, a1);
+  const s1 = p1.helpers.packToLocal(p1.ask.to.x, p1.ask.to.y, a1);
+  p1.cb({
+    ok: true,
+    cost: 4000,
+    lengthM: 300,
+    issues: [],
+    pts: new Float32Array([s0[0], s0[1], 0, s1[0], s1[1], 0]),
+    marks: new Float32Array([])
+  });
+  await flushMicrotasks();
+
+  assert.equal(t1.fields['.plan-commit'].disabled, true);
+  assert.match(t1.fields['.plan-warning'].textContent, /再プレビュー/);
+  t1.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+  assert.equal(tw1.editCalls.length, 0);
+
+  // Re-preview with stable world & fresh equal {kind,lon,lat} frame objects -> succeeds and commits
+  t1.fields['.plan-repreview'].fire('click');
+  await flushMicrotasks();
+  assert.equal(pending1.length, 2);
+  const p2 = pending1[1];
+  const a2 = { ...p2.helpers.anchorState };
+  const q0 = p2.helpers.packToLocal(p2.ask.from.x, p2.ask.from.y, a2);
+  const q1 = p2.helpers.packToLocal(p2.ask.to.x, p2.ask.to.y, a2);
+  p2.cb({
+    ok: true,
+    cost: 4000,
+    lengthM: 300,
+    issues: [],
+    pts: new Float32Array([q0[0], q0[1], 0, q1[0], q1[1], 0]),
+    marks: new Float32Array([])
+  });
+  await flushMicrotasks();
+  assert.equal(t1.fields['.plan-commit'].disabled, false);
+
+  // Mock B: frame {kind,lon,lat} changes mid-preview -> blocked
+  t1.fields['.plan-repreview'].fire('click');
+  await flushMicrotasks();
+  assert.equal(pending1.length, 3);
+  currentFrame = { kind: 'local', lon: 139.767, lat: 35.681 };
+  const p3 = pending1[2];
+  const a3 = { ...p3.helpers.anchorState };
+  const r0 = p3.helpers.packToLocal(p3.ask.from.x, p3.ask.from.y, a3);
+  const r1 = p3.helpers.packToLocal(p3.ask.to.x, p3.ask.to.y, a3);
+  p3.cb({
+    ok: true,
+    cost: 4000,
+    lengthM: 300,
+    issues: [],
+    pts: new Float32Array([r0[0], r0[1], 0, r1[0], r1[1], 0]),
+    marks: new Float32Array([])
+  });
+  await flushMicrotasks();
+  assert.equal(t1.fields['.plan-commit'].disabled, true);
+  assert.match(t1.fields['.plan-warning'].textContent, /再プレビュー/);
+});
+
+test('TW-000017 regression: client.edit ambiguous/undefined responses are not treated as success, preserve strokes, and prevent double-submit', async () => {
+  for (const ambiguousResult of [undefined, null, {}, { ok: null }, true]) {
+    const t = setup();
+    const twMock = attachMockTwPlanApi(t, {
+      onEdit() {
+        return Promise.resolve(ambiguousResult);
+      }
+    });
+    t.fields['.toggle'].fire('click');
+    drawLine(t, 20, 40, 80, 40);
+    t.toolBtns['plan-convert'].fire('click');
+    // Turn eraseOriginal ON to prove ambiguous response does NOT erase original strokes
+    t.fields['.plan-erase'].checked = true;
+    t.fields['.plan-erase'].fire('change', { target: t.fields['.plan-erase'] });
+    t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+    await flushMicrotasks();
+    assert.equal(t.fields['.plan-commit'].disabled, false);
+
+    t.fields['.plan-commit'].fire('click');
+    await flushMicrotasks();
+    assert.equal(twMock.editCalls.length, 1);
+    assert.equal(committedLines(t).length, 1);
+    assert.equal(t.fields['.plan-commit'].disabled, true);
+    assert.match(t.fields['.plan-warning'].textContent, /不明/);
+
+    // Clicking commit again must NOT send a duplicate edit
+    t.fields['.plan-commit'].fire('click');
+    await flushMicrotasks();
+    assert.equal(twMock.editCalls.length, 1);
+  }
+});
