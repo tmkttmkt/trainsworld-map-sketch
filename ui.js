@@ -112,7 +112,12 @@
         gap: 6px;
         user-select: none;
       }
-      .panel.collapsed .body { display: none; }
+      .panel.collapsed {
+        width: fit-content;
+        padding: 6px 8px;
+        gap: 0;
+      }
+      .panel.collapsed > :not(.header) { display: none; }
       .header {
         display: flex;
         align-items: center;
@@ -121,10 +126,16 @@
         border-bottom: 1px solid var(--rule, rgba(75, 64, 58, 0.22));
         padding-bottom: 5px;
       }
+      .panel.collapsed .header {
+        border-bottom: none;
+        padding-bottom: 0;
+        gap: 8px;
+      }
       .title {
         font-size: 13px;
         font-weight: 700;
         letter-spacing: 0.01em;
+        white-space: nowrap;
       }
       .status {
         margin: 0;
@@ -189,6 +200,7 @@
         height: 24px;
         padding: 0;
         font-size: 14px;
+        flex-shrink: 0;
       }
       .swatches {
         display: flex;

@@ -816,7 +816,7 @@ test('TW-000021: debug late mount, height changes, hide/show, replacement and re
   assert.equal(t.host.style.top, '268px');
 });
 
-test('TW-000019: right edge remains fixed despite right obstacles, reduced map width, collapse and UI scaling without inner scroll', () => {
+test('TW-000019/TW-000022: right edge stays fixed without inner scroll, collapse shrinks to header bar while preserving state and Escape', async () => {
   for (const width of [320, 1280]) {
     for (const height of [180, 720]) {
       const pos = uiMod.computePanelPlacement({ width, height },
@@ -834,12 +834,20 @@ test('TW-000019: right edge remains fixed despite right obstacles, reduced map w
       assert.equal(Number.parseFloat(t.host.style.right) * zoom, 12);
     };
     assertRight();
+    assert.match(t.shadow.innerHTML, /\.panel\.collapsed\s*>\s*:not\(\.header\)\s*\{\s*display:\s*none;\s*\}/);
+    assert.match(t.shadow.innerHTML, /\.panel\.collapsed\s*\{[^}]*width:\s*fit-content;/);
     t.toolBtns['plan-convert'].fire('click');
     assertRight();
     t.fields['.collapse-btn'].fire('click');
     assertRight();
-    assert.equal(t.fields['.tools-section'].classList.contains('hidden'), false);
+    assert.equal(t.fields['.panel'].classList.contains('collapsed'), true);
+    assert.equal(t.fields['.collapse-btn'].getAttribute('aria-expanded'), 'false');
+    assert.equal(t.fields['.collapse-btn'].textContent, '+');
+    assert.equal(t.toolBtns['plan-convert'].getAttribute('aria-pressed'), 'true');
     t.fields['.collapse-btn'].fire('click');
+    assert.equal(t.fields['.panel'].classList.contains('collapsed'), false);
+    assert.equal(t.fields['.collapse-btn'].getAttribute('aria-expanded'), 'true');
+    assert.equal(t.fields['.collapse-btn'].textContent, '−');
     t.window.innerWidth = 320;
     t.window.innerHeight = 180;
     t.fireWindow('resize');
@@ -850,6 +858,66 @@ test('TW-000019: right edge remains fixed despite right obstacles, reduced map w
     assert.equal(t.fields['.panel'].style.overflow, undefined);
     assert.doesNotMatch(t.shadow.innerHTML, /overflow\s*:|overflow-y\s*:|max-height\s*:/i);
   }
+
+  // Collapse preserves tool, colour/width, strokes, draft, and plan preview; Escape still works while collapsed.
+  const t = setup();
+  const twMock = attachMockTwPlanApi(t);
+  t.toolBtns.freehand.fire('click');
+  t.swatches['#3498db'].fire('click');
+  t.fields['.width-input'].value = '10';
+  t.fields['.width-input'].fire('input', { target: t.fields['.width-input'] });
+  drawLine(t, 20, 40, 80, 40);
+  t.toolBtns.polyline.fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 20, clientY: 90 });
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 90, clientY: 90 });
+  assert.equal(t.fields['.multi-count'].textContent, '2 点');
+
+  t.fields['.collapse-btn'].fire('click');
+  assert.equal(t.fields['.panel'].classList.contains('collapsed'), true);
+  assert.equal(t.toolBtns.polyline.getAttribute('aria-pressed'), 'true');
+  assert.equal(t.svg.style.pointerEvents, 'auto');
+  assert.equal(t.fields['.colour-code'].textContent, '#3498db');
+  assert.equal(t.fields['.width-value'].textContent, '10 px');
+  assert.equal(committedLines(t).length, 1);
+  assert.equal(t.fields['.multi-count'].textContent, '2 点');
+
+  t.fields['.collapse-btn'].fire('click');
+  assert.equal(t.fields['.panel'].classList.contains('collapsed'), false);
+  assert.equal(t.toolBtns.polyline.getAttribute('aria-pressed'), 'true');
+  assert.equal(t.fields['.colour-code'].textContent, '#3498db');
+  assert.equal(t.fields['.width-value'].textContent, '10 px');
+  assert.equal(committedLines(t).length, 1);
+  assert.equal(t.fields['.multi-count'].textContent, '2 点');
+
+  // Escape from collapsed state cancels draft first, then deactivates tool.
+  t.fields['.collapse-btn'].focus();
+  t.fields['.collapse-btn'].fire('click');
+  assert.equal(t.dispatchThroughDom(t.fields['.collapse-btn'], 'keydown', { key: 'Escape' }).defaultPrevented, true);
+  assert.equal(t.fields['.multi-count'].textContent, '0 点');
+  assert.equal(t.toolBtns.polyline.getAttribute('aria-pressed'), 'true');
+  assert.equal(t.dispatchThroughDom(t.fields['.collapse-btn'], 'keydown', { key: 'Escape' }).defaultPrevented, true);
+  assertNoToolActive(t);
+  assert.equal(t.svg.style.pointerEvents, 'none');
+
+  // Plan preview also survives collapse/expand and clears on Escape while collapsed.
+  t.fields['.collapse-btn'].fire('click');
+  t.toolBtns['plan-convert'].fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, false);
+  t.fields['.collapse-btn'].fire('click');
+  assert.equal(twMock.dropCount(), 0);
+  assert.equal(t.fields['.plan-commit'].disabled, false);
+  assert.equal(t.toolBtns['plan-convert'].getAttribute('aria-pressed'), 'true');
+  t.fields['.collapse-btn'].fire('click');
+  assert.equal(t.fields['.plan-commit'].disabled, false);
+  t.fields['.collapse-btn'].fire('click');
+  t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Escape' });
+  assert.equal(twMock.dropCount(), 1);
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+  assert.equal(t.toolBtns['plan-convert'].getAttribute('aria-pressed'), 'true');
+  t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Escape' });
+  assertNoToolActive(t);
 });
 
 test('TW-000019: pending plan commit blocks tool changes, re-click toggle, Escape, Undo and clear until its single edit resolves', async () => {
@@ -1618,9 +1686,9 @@ function attachMockTwPlanApi(t, opts = {}) {
   };
 }
 
-test('TW-000017 unit: manifest v0.3.4 load order and 4 track kinds RouteAsk contract', () => {
+test('TW-000017 unit: manifest v0.3.5 load order and 4 track kinds RouteAsk contract', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.version, '0.3.4');
+  assert.equal(manifest.version, '0.3.5');
   const scripts = manifest.content_scripts[0].js;
   assert.ok(scripts.includes('plan.js'));
   assert.ok(scripts.indexOf('plan.js') < scripts.indexOf('sketch.js'));
