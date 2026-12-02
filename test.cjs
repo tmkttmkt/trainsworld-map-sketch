@@ -234,6 +234,11 @@ function setup(opts = {}) {
       mapEventHandlers[name].push(fn);
     }
   };
+  if (!opts.noMapOff) {
+    map.off = (name, fn) => {
+      mapEventHandlers[name] = (mapEventHandlers[name] || []).filter(listener => listener !== fn);
+    };
+  }
 
   const winListeners = [];
   const docListeners = [];
@@ -260,7 +265,7 @@ function setup(opts = {}) {
     innerHeight: 720,
     MutationObserver: MockMutationObserver,
     getComputedStyle: () => ({ zoom: String(opts.zoom || 1), display: 'block', visibility: 'visible', opacity: '1' }),
-    tw: opts.noMap ? {} : { map },
+    tw: { ...(opts.noMap ? {} : { map }), ...(opts.client ? { client: opts.client } : {}) },
     trainsworld: api ? { markModded: () => { marks += 1; } } : {},
     addEventListener(type, fn, options) {
       const capture = typeof options === 'boolean' ? options : !!(options && options.capture);
@@ -422,6 +427,7 @@ function setup(opts = {}) {
     mapHandlers,
     panCalls,
     fireMapEvent(name) { (mapEventHandlers[name] || []).forEach(fn => fn()); },
+    mapEventListenerCount: name => (mapEventHandlers[name] || []).length,
     dispatchThroughDom,
     triggerRootMutation() {
       for (const obs of [...mutationObservers]) {
@@ -2476,4 +2482,187 @@ test('TW-000020: panel stays hidden on title/no-map/ui-hidden, auto-shows after 
   assert.equal(t.host.style.display, '');
   assert.equal(t.activeIntervalCount(), 0);
   assert.equal(t.getSvg().children.filter(c => c.tagName === 'POLYLINE' && c.attrs['data-stroke-id']).length, 1);
+});
+
+test('TW-000020 regression: ordinary tools and title/theme/ui-hidden mutations never drop an unowned game preview', () => {
+  for (const initial of [{}, { choosing: true }, { uiHidden: true }, { noMap: true, allowInterval: true }]) {
+    let gameDrops = 0;
+    const t = setup({ ...initial, client: { dropPreview() { gameDrops++; } } });
+    assert.equal(gameDrops, 0, 'initial environment sync must leave the game preview alone');
+    if (!initial.choosing && !initial.uiHidden && !initial.noMap) {
+      t.toolBtns.freehand.fire('click');
+      drawLine(t);
+      t.toolBtns.eraser.fire('click');
+      t.fields['.undo'].fire('click');
+      t.fields['.clear'].fire('click');
+      t.toolBtns['plan-convert'].fire('click'); // Selecting the tool does not request a preview.
+      t.fields['.plan-cancel'].fire('click');
+      t.toolBtns['plan-convert'].fire('click');
+    }
+    const clicks = [];
+    const keys = [];
+    t.window.addEventListener('click', () => clicks.push('click'));
+    t.window.addEventListener('keydown', e => keys.push(e.key));
+    for (const hidden of ['choosing', 'ui-hidden']) {
+      t.root.classList.add(hidden);
+      t.triggerRootMutation();
+      t.root.classList.toggle('dark');
+      t.triggerRootMutation();
+      t.root.style.zoom = '1.25';
+      t.triggerRootMutation();
+      t.dispatchThroughDom(t.canvas, 'click');
+      assert.equal(t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Escape' }).defaultPrevented, false);
+      t.root.classList.remove(hidden);
+      t.triggerRootMutation();
+    }
+    assert.equal(gameDrops, 0, 'no extension request means no shared queue cancellation');
+    assert.deepEqual(clicks, ['click', 'click']);
+    assert.deepEqual(keys, ['Escape', 'Escape']);
+  }
+});
+
+test('TW-000020 regression: hiding cancels a held or pending extension preview exactly once on its originating client', async () => {
+  for (const pending of [false, true]) {
+    const t = setup();
+    let answerLater;
+    const tw = attachMockTwPlanApi(t, pending ? { onPreview(_ask, cb) { answerLater = cb; } } : {});
+    t.toolBtns.freehand.fire('click');
+    drawLine(t, 20, 40, 80, 40);
+    t.toolBtns['plan-convert'].fire('click');
+    assert.equal(tw.dropCount(), 0);
+    t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+    await flushMicrotasks();
+    assert.equal(tw.previewCalls.length, 1);
+    assert.equal(t.fields['.plan-commit'].disabled, pending);
+    assert.equal(t.pendingTimeoutCount(), pending ? 1 : 0);
+
+    // Replacing the API must not redirect cancellation to another client's queue.
+    let replacementDrops = 0;
+    if (pending) t.window.tw.client = { dropPreview() { replacementDrops++; } };
+    t.root.classList.add('ui-hidden');
+    t.triggerRootMutation();
+    await flushMicrotasks();
+    assert.equal(tw.dropCount(), 1, 'clearPlanPreview and setEditing must share one ownership release');
+    assert.equal(replacementDrops, 0);
+    assert.equal(t.pendingTimeoutCount(), 0);
+    assertNoToolActive(t);
+    if (answerLater) {
+      answerLater({ ok: true, pts: new Float32Array([0, 0, 0, 1, 1, 0]), marks: new Float32Array() });
+      await flushMicrotasks();
+    }
+    t.fireAllTimeouts();
+    for (let i = 0; i < 3; i++) {
+      t.root.classList.toggle('dark');
+      t.triggerRootMutation();
+      t.root.style.zoom = String(1 + i / 10);
+      t.triggerRootMutation();
+    }
+    assert.equal(tw.dropCount(), 1, 'stale callbacks, timers and unrelated mutations must not drop again');
+    assert.equal(replacementDrops, 0);
+    assert.equal(t.fields['.plan-commit'].disabled, true);
+    assert.equal(committedLines(t).length, 1);
+  }
+});
+
+test('TW-000020 regression: edit releases its preview before sending and its late answer leaves a subsequent game preview alone', async () => {
+  for (const outcome of ['success', 'ambiguous', 'failure']) {
+    const t = setup();
+    let resolveEdit;
+    let rejectEdit;
+    let gamePreviewActive = false;
+    let gameDrops = 0;
+    let dropsAtEdit;
+    const tw = attachMockTwPlanApi(t, { onEdit() {
+      dropsAtEdit = tw.dropCount();
+      return new Promise((resolve, reject) => { resolveEdit = resolve; rejectEdit = reject; });
+    } });
+    const drop = t.window.tw.client.dropPreview;
+    t.window.tw.client.dropPreview = () => {
+      if (gamePreviewActive) gameDrops++;
+      drop();
+    };
+    t.toolBtns.freehand.fire('click');
+    drawLine(t, 20, 40, 80, 40);
+    t.toolBtns['plan-convert'].fire('click');
+    t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+    await flushMicrotasks();
+    t.fields['.plan-commit'].fire('click');
+    t.fields['.plan-commit'].fire('click');
+    assert.equal(dropsAtEdit, 1, 'owned preview must be released before edit, which does not clear Newest');
+    assert.equal(tw.editCalls.length, 1);
+    t.root.classList.add('ui-hidden');
+    t.triggerRootMutation();
+    assert.equal(t.mapHandlers.dragPan.isEnabled(), true);
+    assertNoToolActive(t);
+    gamePreviewActive = true; // Game input is now released; the shared queue can belong to the game.
+    if (outcome === 'failure') rejectEdit(new Error('refused'));
+    else resolveEdit(outcome === 'success' ? { ok: true } : undefined);
+    await flushMicrotasks();
+    t.root.style.zoom = '1.5';
+    t.triggerRootMutation();
+    assert.equal(tw.dropCount(), 1);
+    assert.equal(gameDrops, 0, 'late extension cleanup must not cancel the game preview');
+    assert.equal(tw.editCalls.length, 1);
+    assert.equal(committedLines(t).length, 1);
+    assert.equal(t.fields['.plan-commit'].disabled, true);
+  }
+});
+
+test('TW-000020 regression: map detach/reattach binds move/resize once, with off or without off, and ignores old maps', () => {
+  for (const noMapOff of [false, true]) {
+    const t = setup({ noMapOff, allowInterval: true });
+    const replacementListeners = {};
+    const replacement = {
+      ...t.map,
+      on(ev, fn) { (replacementListeners[ev] ||= []).push(fn); },
+      off(ev, fn) { replacementListeners[ev] = (replacementListeners[ev] || []).filter(l => l !== fn); }
+    };
+    let renders = 0;
+    let placements = 0;
+    const getRect = t.host.getBoundingClientRect.bind(t.host);
+    t.host.getBoundingClientRect = () => { placements++; return getRect(); };
+    function countRenders() {
+      const svg = t.getSvg();
+      const replace = svg.replaceChildren.bind(svg);
+      svg.replaceChildren = (...nodes) => { renders++; replace(...nodes); };
+    }
+    function expectEvent(fire, ev, expected) {
+      renders = 0;
+      placements = 0;
+      fire(ev);
+      assert.equal(renders, expected, `${ev} render count (noMapOff=${noMapOff})`);
+      assert.equal(placements, ev === 'resize' ? expected : 0, `${ev} placement count`);
+    }
+    countRenders();
+    for (let i = 0; i < 3; i++) {
+      for (const ev of ['move', 'resize']) {
+        assert.equal(t.mapEventListenerCount(ev), 1);
+        expectEvent(t.fireMapEvent, ev, 1);
+      }
+      t.window.tw.map = null;
+      t.triggerRootMutation();
+      for (const ev of ['move', 'resize']) {
+        assert.equal(t.mapEventListenerCount(ev), noMapOff ? 1 : 0);
+        expectEvent(t.fireMapEvent, ev, 0);
+      }
+      t.window.tw.map = t.map;
+      t.tickIntervals();
+      countRenders();
+    }
+    t.window.tw.map = replacement;
+    t.triggerRootMutation();
+    countRenders();
+    for (const ev of ['move', 'resize']) {
+      expectEvent(t.fireMapEvent, ev, 0);
+      expectEvent(name => replacementListeners[name].forEach(fn => fn()), ev, 1);
+    }
+    t.window.tw.map = t.map;
+    t.triggerRootMutation();
+    countRenders();
+    for (const ev of ['move', 'resize']) {
+      assert.equal(t.mapEventListenerCount(ev), 1);
+      expectEvent(t.fireMapEvent, ev, 1);
+      expectEvent(name => replacementListeners[name].forEach(fn => fn()), ev, 0);
+    }
+  }
 });

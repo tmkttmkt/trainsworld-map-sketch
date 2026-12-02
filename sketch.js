@@ -29,6 +29,7 @@
   let canvas = null;
   let mapContainer = null;
   let svg = null;
+  const mapEventBindings = new WeakMap();
 
   let ready = false;
   let editing = false;
@@ -71,6 +72,8 @@
   let planPreviewGen = 0;
   let planPreviewReqSeq = 0;
   let activePlanReq = null;
+  // Only our submitted/held preview may be dropped from the shared Newest queue.
+  let planPreviewClient = null;
   let planSelectedIds = [];
   let planAssembled = null;
   let planRouteAsk = null;
@@ -446,9 +449,11 @@
   }
 
   function dropRemotePreview() {
+    const client = planPreviewClient;
+    planPreviewClient = null;
+    if (!client) return;
     try {
-      const client = window.tw && window.tw.client;
-      if (client && typeof client.dropPreview === 'function') {
+      if (typeof client.dropPreview === 'function') {
         client.dropPreview();
       }
     } catch (_) {}
@@ -570,7 +575,9 @@
       }
 
       try {
-        const ret = tw.client.preview(routeAsk, onAnswer);
+        const client = tw.client;
+        planPreviewClient = client;
+        const ret = client.preview(routeAsk, onAnswer);
         if (ret && typeof ret.then === 'function') {
           ret.then(
             res => { if (res !== undefined) onAnswer(res); },
@@ -909,6 +916,9 @@
     syncUi();
 
     try {
+      // edit() does not drain the shared preview queue. Release ours before
+      // sending, so a later edit answer cannot drop a new game-tool preview.
+      dropRemotePreview();
       const editResult = await Promise.resolve(tw.client.edit({ op: 'route', ...askToSend }));
       if (editResult === false || (editResult && typeof editResult === 'object' && editResult.ok === false)) {
         throw new Error(editResult && editResult.error ? String(editResult.error) : '計画線追加が拒否された');
@@ -1422,6 +1432,7 @@
     cancelMultiPoint();
     clearPathPreview();
     if (planState !== 'committing') clearPlanPreview({ dropRemote: true });
+    else dropRemotePreview(); // Input is released even while edit() is pending.
     eraserHoverScreen = null;
     tool = 'none';
     if (editing) {
@@ -1619,6 +1630,11 @@
 
   function detachMap() {
     deactivateForHidden();
+    const listeners = mapEventBindings.get(map);
+    if (listeners && typeof map.off === 'function') {
+      for (const [ev, listener] of listeners) map.off(ev, listener);
+      mapEventBindings.delete(map);
+    }
     ready = false;
     map = null;
     canvas = null;
@@ -1666,11 +1682,20 @@
     });
     svg.addEventListener('pointercancel', handlePointerCancel);
 
-    for (const ev of ['move', 'resize']) {
-      map.on(ev, () => {
-        render();
-        if (ev === 'resize') panel.reposition();
-      });
+    if (!mapEventBindings.has(candidate)) {
+      const listeners = new Map();
+      mapEventBindings.set(candidate, listeners);
+      for (const ev of ['move', 'resize']) {
+        const listener = () => {
+          // Maps without off() keep one dormant binding, reused on reattach.
+          // Ignore detached maps and callbacks retained after off().
+          if (!ready || map !== candidate || mapEventBindings.get(candidate) !== listeners) return;
+          render();
+          if (ev === 'resize') panel.reposition();
+        };
+        listeners.set(ev, listener);
+        candidate.on(ev, listener);
+      }
     }
 
     ready = true;
