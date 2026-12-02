@@ -1052,6 +1052,10 @@
     }
 
     if (e.button !== 0) return;
+    // Capture prevents the browser's pointer default from focusing MapLibre's
+    // canvas. Explicitly return focus to the map so Enter cannot re-click the
+    // selected tool button and discard its draft. Panel keys remain native.
+    if (canvas && typeof canvas.focus === 'function') canvas.focus({ preventScroll: true });
     if (tool !== 'same-colour' && tool !== 'plan-convert' && !ensureModMarked()) return;
 
     if (tool === 'freehand') {
@@ -1352,8 +1356,8 @@
 
   function statusForTool(t) {
     if (t === 'freehand') return '左ドラッグで描画。右ドラッグで地図移動。';
-    if (t === 'polyline') return 'クリックで折れ線を追加。確定またはダブルクリックで完了。';
-    if (t === 'curve') return 'クリックで通過点を追加し平滑曲線を描画。確定で完了。';
+    if (t === 'polyline') return 'クリックで点を追加。Enter または確定で完成。';
+    if (t === 'curve') return 'クリックで通過点を追加。Enter または確定で曲線を完成。';
     if (t === 'eraser') return '左ドラッグでなぞった部分を消去。右ドラッグで地図移動。';
     if (t === 'same-colour') return 'まとめ消し: つながった同色の線が対象。線をクリックしてプレビューし適用。';
     if (t === 'plan-convert') return '計画にする: つながった同色の線をクリックしてプレビューを確認後、計画線を追加。';

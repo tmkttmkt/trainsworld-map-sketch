@@ -89,6 +89,12 @@ function setup(opts = {}) {
     }
     setAttribute(k, v) { this.attrs[k] = String(v); }
     getAttribute(k) { return this.attrs[k] !== undefined ? this.attrs[k] : null; }
+    focus(options) {
+      this.focusOptions = options;
+      const inShadow = shadow.contains(this);
+      documentObj.activeElement = inShadow ? host : this;
+      shadow.activeElement = inShadow ? this : null;
+    }
     setPointerCapture(id) { this.capturedId = id; }
     hasPointerCapture(id) { return this.capturedId === id; }
     releasePointerCapture() { this.capturedId = null; }
@@ -181,6 +187,8 @@ function setup(opts = {}) {
   shadow.append(...Object.values(singleFields), ...toolBtns, ...swatches);
 
   const root = new MockElement('html');
+  const body = new MockElement('body');
+  root.append(body);
   if (opts.choosing) root.classList.add('choosing');
   if (opts.uiHidden) root.classList.add('ui-hidden');
   const mapContainer = new MockElement('div');
@@ -188,7 +196,7 @@ function setup(opts = {}) {
   const canvas = new MockElement('canvas');
   mapContainer.append(canvasContainer);
   canvasContainer.append(canvas);
-  root.append(mapContainer);
+  body.append(mapContainer);
 
   let offsetX = 0;
   let offsetY = 0;
@@ -243,28 +251,43 @@ function setup(opts = {}) {
   const winListeners = [];
   const docListeners = [];
   const mutationObservers = [];
+  const resizeObservers = [];
+  const animationFrames = [];
+  const obstacleNodes = new Map();
+  let obstacleQueries = 0;
 
   class MockMutationObserver {
     constructor(cb) {
       this.cb = cb;
       this.target = null;
       this.connected = false;
+      this.observations = new Map();
       mutationObservers.push(this);
     }
-    observe(target) {
+    observe(target, options) {
       this.target = target;
       this.connected = true;
+      this.observations.set(target, options);
     }
     disconnect() {
       this.connected = false;
+      this.observations.clear();
     }
+  }
+
+  class MockResizeObserver {
+    constructor(cb) { this.cb = cb; this.targets = new Set(); resizeObservers.push(this); }
+    observe(target) { this.targets.add(target); }
+    disconnect() { this.targets.clear(); }
   }
 
   const windowObj = {
     innerWidth: 1280,
     innerHeight: 720,
     MutationObserver: MockMutationObserver,
-    getComputedStyle: () => ({ zoom: String(opts.zoom || 1), display: 'block', visibility: 'visible', opacity: '1' }),
+    ResizeObserver: MockResizeObserver,
+    requestAnimationFrame: cb => animationFrames.push(cb),
+    getComputedStyle: node => ({ zoom: String(opts.zoom || 1), display: 'block', visibility: 'visible', opacity: '1', ...node.style }),
     tw: { ...(opts.noMap ? {} : { map }), ...(opts.client ? { client: opts.client } : {}) },
     trainsworld: api ? { markModded: () => { marks += 1; } } : {},
     addEventListener(type, fn, options) {
@@ -283,9 +306,15 @@ function setup(opts = {}) {
   const documentObj = {
     hidden: false,
     documentElement: root,
+    body,
+    activeElement: body,
     createElement: tag => new MockElement(tag),
     createElementNS: (_ns, tag) => new MockElement(tag),
-    querySelectorAll: () => [],
+    getElementById(id) {
+      const find = node => node.getAttribute('id') === id ? node : node.children.map(find).find(Boolean);
+      return find(root) || null;
+    },
+    querySelectorAll(sel) { obstacleQueries++; return obstacleNodes.get(sel) || []; },
     addEventListener(type, fn, options) {
       const capture = typeof options === 'boolean' ? options : !!(options && options.capture);
       docListeners.push({ type, fn, capture });
@@ -424,6 +453,38 @@ function setup(opts = {}) {
     canvas,
     mapContainer,
     root,
+    body,
+    setObstacles: (sel, nodes) => obstacleNodes.set(sel, nodes),
+    obstacleQueryCount: () => obstacleQueries,
+    mutationObservers,
+    resizeObservers,
+    triggerMutation(record) {
+      for (const obs of [...mutationObservers]) {
+        const matches = [...obs.observations].some(([target, options]) => {
+          if (record.target !== target && !(options.subtree && target.contains(record.target))) return false;
+          if (!options[record.type]) return false;
+          return record.type !== 'attributes' || !options.attributeFilter || options.attributeFilter.includes(record.attributeName);
+        });
+        if (matches) obs.cb([record]);
+      }
+    },
+    triggerResize(node) {
+      for (const obs of resizeObservers) if (obs.targets.has(node)) obs.cb([{ target: node }]);
+    },
+    flushLayout() {
+      const pending = animationFrames.splice(0);
+      for (const cb of pending) cb();
+      assert.equal(animationFrames.length, 0, 'layout must not queue itself');
+    },
+    pressNativeKey(key) {
+      const target = shadow.activeElement || documentObj.activeElement;
+      const ev = dispatchThroughDom(target, 'keydown', { key });
+      // Model the button default action omitted by ordinary synthetic dispatch.
+      if (!ev.defaultPrevented && key === 'Enter' && target.tagName === 'BUTTON' && !target.disabled) {
+        dispatchThroughDom(target, 'click');
+      }
+      return ev;
+    },
     mapHandlers,
     panCalls,
     fireMapEvent(name) { (mapEventHandlers[name] || []).forEach(fn => fn()); },
@@ -448,6 +509,7 @@ function setup(opts = {}) {
     },
     setOffset(nx, ny = 0) { offsetX = nx; offsetY = ny; },
     setScale(s) { scale = s; },
+    setUiZoom(s) { opts.zoom = s; },
     marks: () => marks,
     confirmations: () => confirmations,
     reject() { accept = false; },
@@ -529,10 +591,11 @@ test('TW-000019: Escape cancels a draft or selected path before returning to nor
 test('TW-000019: Escape works with tool-button focus after map input, while panel editors and button activation stay native', () => {
   const t = setup();
   t.toolBtns.polyline.fire('click');
-  // Clicking the map does not necessarily move keyboard focus off the button.
+  // Explicitly returning to a panel button must still allow native activation.
   t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 30, clientY: 40 });
   t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 100, clientY: 40 });
   for (const key of ['Enter', ' ']) {
+    t.toolBtns.polyline.focus();
     assert.equal(t.dispatchThroughDom(t.toolBtns.polyline, 'keydown', { key }).defaultPrevented, false);
     assert.equal(t.fields['.multi-count'].textContent, '2 点');
   }
@@ -559,6 +622,198 @@ test('TW-000019: Escape works with tool-button focus after map input, while pane
   t.dispatchThroughDom(t.toolBtns.freehand, 'keydown', { key: 'Escape' });
   assertNoToolActive(t);
   assert.equal(committedLines(t).length, 1);
+});
+
+test('TW-000021: focused tool -> three map points -> Enter commits once without native tool re-click or lost draft', () => {
+  for (const tool of ['polyline', 'curve']) {
+    const t = setup();
+    t.toolBtns[tool].focus();
+    t.dispatchThroughDom(t.toolBtns[tool], 'click');
+    assert.equal(t.shadow.activeElement, t.toolBtns[tool]);
+    for (const [x, y] of [[30, 40], [80, 90], [150, 40]]) {
+      t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: x, clientY: y });
+      t.dispatchThroughDom(t.svg, 'pointerup', { clientX: x, clientY: y });
+    }
+    assert.equal(t.fields['.multi-count'].textContent, '3 点');
+    assert.equal(committedLines(t).length, 0);
+    const enter = t.pressNativeKey('Enter');
+    assert.equal(committedLines(t).length, 1);
+    assert.equal(t.fields['.multi-count'].textContent, '0 点');
+    assert.equal(t.toolBtns[tool].getAttribute('aria-pressed'), 'true');
+    assert.equal(enter.defaultPrevented, true);
+    assert.equal(t.document.activeElement, t.canvas);
+    assert.equal(t.shadow.activeElement, null);
+    assert.equal(t.canvas.focusOptions.preventScroll, true);
+    t.pressNativeKey('Enter');
+    assert.equal(committedLines(t).length, 1);
+    t.dispatchThroughDom(t.canvas, 'keydown', { key: 'z', ctrlKey: true });
+    assert.equal(committedLines(t).length, 0, 'one drawing is one Undo');
+    assert.match(t.fields['.status'].textContent, /Enter または確定/);
+  }
+});
+
+test('TW-000021: explicit native editor/button Enter remains native with a draft after map focus transfer', () => {
+  for (const action of ['.multi-back', '.multi-cancel', '.multi-commit']) {
+    const t = setup();
+    t.toolBtns.polyline.focus();
+    t.toolBtns.polyline.fire('click');
+    for (const x of [30, 80, 150]) {
+      t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: x, clientY: 40 });
+      t.dispatchThroughDom(t.svg, 'pointerup', { clientX: x, clientY: 40 });
+    }
+    const gameKeys = [];
+    t.mapContainer.addEventListener('keydown', ev => gameKeys.push(ev.key));
+    for (const tag of ['input', 'select', 'textarea', 'div']) {
+      const editor = t.createElement(tag);
+      if (tag === 'div') editor.setAttribute('contenteditable', 'true');
+      t.shadow.append(editor);
+      editor.focus();
+      const ev = t.pressNativeKey('Enter');
+      assert.equal(ev.defaultPrevented, false);
+      assert.equal(ev.stopped, true, 'native key must not reach the game');
+      assert.equal(t.fields['.multi-count'].textContent, '3 点');
+      assert.equal(committedLines(t).length, 0);
+    }
+    t.fields[action].focus();
+    assert.equal(t.pressNativeKey('Enter').defaultPrevented, false);
+    assert.equal(t.fields['.multi-count'].textContent, action === '.multi-back' ? '2 点' : '0 点');
+    assert.equal(committedLines(t).length, action === '.multi-commit' ? 1 : 0);
+    assert.equal(t.toolBtns.polyline.getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(gameKeys, []);
+  }
+});
+
+function mountDebug(t, bottom = 180) {
+  const debugRoot = t.createElement('div');
+  debugRoot.setAttribute('id', 'debug-root');
+  const debug = t.createElement('pre');
+  debug.setAttribute('id', 'debug');
+  debug._rect = { left: 900, top: 88, right: 1280, bottom, width: 380, height: bottom - 88 };
+  debugRoot.append(debug);
+  t.body.append(debugRoot);
+  t.setObstacles('#debug', [debug]);
+  t.triggerMutation({ type: 'childList', target: t.body });
+  t.flushLayout();
+  return { debugRoot, debug };
+}
+
+test('TW-000021: real #debug selector uses visible zoomed rectangles, stays below tall readout, and preserves right edge', () => {
+  assert.ok(uiMod.OBSTACLE_SELECTORS.includes('#debug'));
+  for (const zoom of [0.75, 1, 1.5, 2]) {
+    const t = setup({ zoom });
+    t.host._rect.width = 268 * zoom;
+    // A CSS-zoomed debug rectangle starts below the old top-edge heuristic.
+    const { debug } = mountDebug(t, 240 * zoom);
+    debug._rect.top = 100 * zoom;
+    debug._rect.height = debug._rect.bottom - debug._rect.top;
+    t.triggerResize(debug);
+    t.flushLayout();
+    assert.equal(Number.parseFloat(t.host.style.top) * zoom, debug._rect.bottom + 8);
+    assert.equal(Number.parseFloat(t.host.style.right) * zoom, 12);
+    assert.equal(t.host.style.left, 'auto');
+    debug._rect.bottom = 950;
+    debug._rect.height = 950 - debug._rect.top;
+    t.triggerResize(debug);
+    t.flushLayout();
+    assert.equal(Number.parseFloat(t.host.style.top) * zoom, 958, 'never clamp back into debug');
+    assert.equal(t.host.style.display, '');
+    assert.doesNotMatch(t.shadow.innerHTML, /overflow\s*:|overflow-y\s*:|max-height\s*:/i);
+    for (const [property, value] of [['display', 'none'], ['visibility', 'hidden'], ['opacity', '0']]) {
+      debug.style[property] = value;
+      t.triggerMutation({ type: 'attributes', target: debug, attributeName: 'style' });
+      t.flushLayout();
+      assert.equal(Number.parseFloat(t.host.style.top) * zoom, 28);
+      delete debug.style[property];
+    }
+    t.triggerMutation({ type: 'attributes', target: debug, attributeName: 'style' });
+    t.flushLayout();
+    assert.equal(Number.parseFloat(t.host.style.top) * zoom, 958);
+    const nextZoom = zoom === 2 ? 1 : 2;
+    t.setUiZoom(nextZoom);
+    t.host._rect.width = 268 * nextZoom;
+    debug._rect.bottom = 240 * nextZoom;
+    debug._rect.height = debug._rect.bottom - debug._rect.top;
+    t.triggerRootMutation();
+    assert.equal(Number.parseFloat(t.host.style.top) * nextZoom, debug._rect.bottom + 8);
+    assert.equal(Number.parseFloat(t.host.style.right) * nextZoom, 12);
+  }
+});
+
+test('TW-000021: debug late mount, height changes, hide/show, replacement and removal follow bounded observers, not perfText churn', () => {
+  const t = setup();
+  const initialTop = t.host.style.top;
+  const { debugRoot, debug } = mountDebug(t);
+  assert.equal(t.host.style.top, '188px');
+  debug._rect.bottom = 320;
+  debug._rect.height = 232;
+  t.triggerResize(debug);
+  t.triggerResize(debugRoot);
+  const beforeFrame = t.obstacleQueryCount();
+  t.flushLayout();
+  assert.equal(t.obstacleQueryCount() - beforeFrame, uiMod.OBSTACLE_SELECTORS.length, 'one layout per frame');
+  assert.equal(t.host.style.top, '328px');
+  debug._rect.bottom = 130;
+  debug._rect.height = 42;
+  t.triggerResize(debug);
+  t.flushLayout();
+  assert.equal(t.host.style.top, '138px');
+  const beforeText = t.obstacleQueryCount();
+  for (let i = 0; i < 40; i++) {
+    t.triggerMutation({ type: 'characterData', target: debug });
+    t.triggerMutation({ type: 'childList', target: debug });
+  }
+  t.flushLayout();
+  assert.equal(t.obstacleQueryCount(), beforeText, 'perfText must not trigger queries or layout');
+  for (const obs of t.mutationObservers) {
+    for (const options of obs.observations.values()) {
+      assert.ok(!options.subtree && !options.characterData, 'no broad subtree/text observer');
+    }
+  }
+  debug.remove();
+  t.setObstacles('#debug', []);
+  t.triggerMutation({ type: 'childList', target: debugRoot });
+  t.flushLayout();
+  assert.equal(t.host.style.top, initialTop);
+  const replacement = t.createElement('pre');
+  replacement.setAttribute('id', 'debug');
+  replacement._rect = { ...debug._rect, bottom: 220, height: 132 };
+  debugRoot.append(replacement);
+  t.setObstacles('#debug', [replacement]);
+  t.triggerMutation({ type: 'childList', target: debugRoot });
+  t.flushLayout();
+  assert.equal(t.host.style.top, '228px');
+  const afterReplace = t.obstacleQueryCount();
+  t.triggerResize(debug);
+  t.flushLayout();
+  assert.equal(t.obstacleQueryCount(), afterReplace, 'detached debug is no longer observed');
+  replacement._rect.height = 0;
+  t.triggerResize(replacement);
+  t.flushLayout();
+  assert.equal(t.host.style.top, initialTop);
+  replacement._rect.height = 132;
+  t.triggerResize(replacement);
+  t.flushLayout();
+  assert.equal(t.host.style.top, '228px');
+  debugRoot.remove();
+  t.setObstacles('#debug', []);
+  t.triggerMutation({ type: 'childList', target: t.body });
+  t.flushLayout();
+  assert.equal(t.host.style.top, initialTop);
+  assert.equal(t.activeIntervalCount(), 0);
+  assert.equal(t.pendingTimeoutCount(), 0);
+  const delayedRoot = t.createElement('div');
+  delayedRoot.setAttribute('id', 'debug-root');
+  t.body.append(delayedRoot);
+  t.triggerMutation({ type: 'childList', target: t.body });
+  t.flushLayout();
+  assert.equal(t.host.style.top, initialTop);
+  debug._rect.bottom = 260;
+  debug._rect.height = 172;
+  delayedRoot.append(debug);
+  t.setObstacles('#debug', [debug]);
+  t.triggerMutation({ type: 'childList', target: delayedRoot });
+  t.flushLayout();
+  assert.equal(t.host.style.top, '268px');
 });
 
 test('TW-000019: right edge remains fixed despite right obstacles, reduced map width, collapse and UI scaling without inner scroll', () => {
@@ -1363,9 +1618,9 @@ function attachMockTwPlanApi(t, opts = {}) {
   };
 }
 
-test('TW-000017 unit: manifest v0.3.3 load order and 4 track kinds RouteAsk contract', () => {
+test('TW-000017 unit: manifest v0.3.4 load order and 4 track kinds RouteAsk contract', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.version, '0.3.3');
+  assert.equal(manifest.version, '0.3.4');
   const scripts = manifest.content_scripts[0].js;
   assert.ok(scripts.includes('plan.js'));
   assert.ok(scripts.indexOf('plan.js') < scripts.indexOf('sketch.js'));

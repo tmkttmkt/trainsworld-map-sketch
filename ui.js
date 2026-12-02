@@ -14,6 +14,7 @@
 
   const OBSTACLE_SELECTORS = [
     '#topbar',
+    '#debug',
     '.map-sky',
     '.guide',
     '.map-zoom',
@@ -56,11 +57,13 @@
 
     const baseLeft = Math.max(0, vw - pw - PANEL_MARGIN);
     let baseTop = Math.max(bounds.top + OBSTACLE_GAP, PANEL_MARGIN);
+    let minimumTop = PANEL_MARGIN;
 
     // Ensure panel always sits below top-edge bars (#topbar / .map-sky) overlapping our horizontal band
     for (const r of validObstacles) {
       const horizOverlap = baseLeft < r.right && (baseLeft + pw) > r.left;
-      if (horizOverlap && r.top <= bounds.top + 80 && r.bottom > baseTop - OBSTACLE_GAP) {
+      if (horizOverlap && r.stackBelow) minimumTop = Math.max(minimumTop, r.bottom + OBSTACLE_GAP);
+      if (horizOverlap && (r.stackBelow || r.top <= bounds.top + 80) && r.bottom > baseTop - OBSTACLE_GAP) {
         baseTop = Math.max(baseTop, r.bottom + OBSTACLE_GAP);
       }
     }
@@ -80,7 +83,8 @@
     }
     return {
       left: baseLeft,
-      top: clamp(shiftedTop, PANEL_MARGIN, vh - 40 - PANEL_MARGIN)
+      // An unusually tall debug readout must not clamp us back over it.
+      top: Math.max(minimumTop, clamp(shiftedTop, PANEL_MARGIN, vh - 40 - PANEL_MARGIN))
     };
   }
 
@@ -351,7 +355,7 @@
               <option value="120">120 km/h</option>
               <option value="160" selected>160 km/h</option>
             </select>
-            <p class="hint plan-speed-note">設計速度は曲線半径・勾配の上限設計値であり、最低速度保証ではない。</p>
+            <p class="hint plan-speed-note">曲線の曲がり具合を決める目安。実際の走行速度を保証するものではない。</p>
             <label class="check-row">
               <input type="checkbox" class="plan-ramp" checked>
               <span>立体交差（不成立時は停止）</span>
@@ -477,7 +481,7 @@
           }
           const r = node.getBoundingClientRect();
           if (r && r.width > 1 && r.height > 1) {
-            rects.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+            rects.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom, stackBelow: sel === '#debug' });
           }
         }
       }
@@ -516,6 +520,73 @@
     let resizeObserver = null;
     let mutationObserver = null;
     let onEnvironmentChange = null;
+    let debugRoot = null;
+    let debugNode = null;
+    let debugResizeObserver = null;
+    let debugMutationObserver = null;
+    let debugDiscoveryObserver = null;
+    let discoveryBody = null;
+    let layoutPending = false;
+
+    function scheduleLayout() {
+      if (layoutPending) return;
+      if (typeof win.requestAnimationFrame !== 'function') {
+        reposition();
+        return;
+      }
+      layoutPending = true;
+      win.requestAnimationFrame(() => {
+        layoutPending = false;
+        reposition();
+      });
+    }
+
+    function bindDebugObservers() {
+      const byId = id => typeof doc.getElementById === 'function' ? doc.getElementById(id) : null;
+      const nextRoot = byId('debug-root');
+      const nextNode = byId('debug');
+      if (nextRoot === debugRoot && nextNode === debugNode) return;
+      debugRoot = nextRoot;
+      debugNode = nextNode;
+      if (debugResizeObserver) debugResizeObserver.disconnect();
+      if (debugMutationObserver) debugMutationObserver.disconnect();
+      if (!debugResizeObserver && typeof win.ResizeObserver === 'function') {
+        debugResizeObserver = new win.ResizeObserver(scheduleLayout);
+      }
+      if (!debugMutationObserver && typeof win.MutationObserver === 'function') {
+        debugMutationObserver = new win.MutationObserver(records => {
+          if (records.some(r => r.type === 'childList')) bindDebugObservers();
+          if (records.some(r => r.type === 'attributes')) scheduleLayout();
+        });
+      }
+      for (const node of new Set([debugRoot, debugNode])) {
+        if (!node) continue;
+        if (debugResizeObserver) debugResizeObserver.observe(node);
+        if (debugMutationObserver) {
+          debugMutationObserver.observe(node, {
+            attributes: true,
+            attributeFilter: ['class', 'style', 'hidden'],
+            childList: node === debugRoot
+          });
+        }
+      }
+      scheduleLayout();
+    }
+
+    function bindDebugDiscovery() {
+      if (!debugDiscoveryObserver && typeof win.MutationObserver === 'function') {
+        // React mounts #debug directly in #debug-root. Watch only root children,
+        // never its frequently changing perfText or the entire document subtree.
+        debugDiscoveryObserver = new win.MutationObserver(bindDebugDiscovery);
+      }
+      if (debugDiscoveryObserver && discoveryBody !== doc.body) {
+        debugDiscoveryObserver.disconnect();
+        debugDiscoveryObserver.observe(doc.documentElement, { childList: true });
+        if (doc.body) debugDiscoveryObserver.observe(doc.body, { childList: true });
+        discoveryBody = doc.body;
+      }
+      bindDebugObservers();
+    }
 
     function handleRootMutation() {
       if (typeof onEnvironmentChange === 'function') {
@@ -526,6 +597,7 @@
 
     function bindEnvironmentObserver(callback) {
       onEnvironmentChange = typeof callback === 'function' ? callback : null;
+      bindDebugDiscovery();
       if (!mutationObserver && typeof win.MutationObserver === 'function' && doc.documentElement) {
         mutationObserver = new win.MutationObserver(handleRootMutation);
         try {
