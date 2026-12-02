@@ -33,7 +33,7 @@
   let ready = false;
   let editing = false;
   let consentGranted = false;
-  let tool = 'freehand';
+  let tool = 'none';
   let currentColour = geom.DEFAULT_COLOUR;
   let currentWidthPx = geom.DEFAULT_WIDTH_PX;
   let eraserRadiusPx = 14;
@@ -845,7 +845,7 @@
     planWarningText = chosenMarks.count > 0
       ? `注意: 平面交差が ${chosenMarks.count} 箇所含まれる（立体交差OFF）。`
       : '';
-    setStatus('プレビュー完了。「計画線を追加」で確定（追加後に形状調整・ゲーム側Ctrl+Z可）。');
+    setStatus('プレビュー完了。「計画線を追加」で確定し、「通常操作」に戻って形状を調整できる。');
     render();
     syncUi();
   }
@@ -929,7 +929,7 @@
       planFingerprint = null;
       planSummaryText = '計画線を追加した。次の線をクリックしてプレビュー可能。';
       planWarningText = '';
-      setStatus('計画線を追加した。ゲームのCtrl+Zで元に戻せる。');
+      setStatus('計画線を追加した。「通常操作」に戻ってからゲームのCtrl+Zで元に戻せる。');
       render();
       syncUi();
       return true;
@@ -1217,12 +1217,35 @@
     const command = e.ctrlKey || e.metaKey;
     if (command && !e.altKey && (key === 'z' || key === 'y')) {
       consumeKey(e);
+      if (planState === 'committing') return;
       // No sketch redo exists. Reserve it too, even with an empty undo stack.
       if (key === 'z' && !e.shiftKey) performUndo();
       return;
     }
-    // Enter/Space on panel buttons must retain native button activation.
-    if (inPanel || command || e.altKey) return;
+    if (command || e.altKey) return;
+    if (e.key === 'Escape') {
+      consumeKey(e);
+      if (planState === 'committing') return;
+      if (interaction !== 'none') {
+        if (interaction === 'erasing' && pendingUndoBase) strokes = pendingUndoBase;
+        activeStroke = null;
+        pendingUndoBase = null;
+        eraseChanged = false;
+        handlePointerCancel();
+      } else if (multiPoints.length > 0) {
+        cancelMultiPoint();
+      } else if (previewPathIds.length > 0) {
+        clearPathPreview();
+      } else if (planSelectedIds.length > 0 || planState !== 'idle') {
+        clearPlanPreview({ dropRemote: true });
+      } else {
+        setTool('none');
+      }
+      return;
+    }
+    // Escape also works while a tool button retains focus. Enter/Space and
+    // other panel-button keys keep their native activation/default action.
+    if (inPanel) return;
     if (tool === 'polyline' || tool === 'curve') {
       if (e.key === 'Enter') {
         consumeKey(e);
@@ -1230,16 +1253,7 @@
       } else if (e.key === 'Backspace') {
         consumeKey(e);
         undoMultiPoint();
-      } else if (e.key === 'Escape') {
-        consumeKey(e);
-        cancelMultiPoint();
       }
-    } else if (tool === 'same-colour' && e.key === 'Escape' && previewPathIds.length > 0) {
-      consumeKey(e);
-      clearPathPreview();
-    } else if (tool === 'plan-convert' && e.key === 'Escape' && (planSelectedIds.length > 0 || planState !== 'idle')) {
-      consumeKey(e);
-      if (planState !== 'committing') clearPlanPreview({ dropRemote: true });
     }
   }
 
@@ -1322,12 +1336,31 @@
   }
 
   function setTool(nextTool) {
+    if (!ready || planState === 'committing' || !['none', 'freehand', 'polyline', 'curve', 'eraser', 'same-colour', 'plan-convert'].includes(nextTool)) return;
+    if (tool === nextTool) return;
+    if (nextTool !== 'none' && !editing) {
+      if (!window.trainsworld || typeof window.trainsworld.markModded !== 'function') {
+        setStatus('MOD登録APIがないためツールを使えない。');
+        syncUi();
+        return;
+      }
+      if (!consentGranted && !confirm('このMODを使うとゲームのセーブにMOD使用が記録され、ランキング対象外になる可能性がある。実験用の別セーブを開いている場合のみ続行する。')) {
+        syncUi();
+        return;
+      }
+      consentGranted = true;
+      if (!ensureModMarked()) {
+        syncUi();
+        return;
+      }
+    }
     if (interaction !== 'none') finishActiveInteraction();
     cancelMultiPoint();
     clearPathPreview();
     if (planState !== 'committing') clearPlanPreview({ dropRemote: true });
     eraserHoverScreen = null;
     tool = nextTool;
+    setEditing(tool !== 'none');
     if (editing) setStatus(statusForTool(tool));
     render();
     syncUi();
@@ -1350,13 +1383,14 @@
     } else {
       unbindCaptureGuards();
       restoreMapHandlers();
-      setStatus('描画はこのタブを閉じると消える。');
+      setStatus('通常操作。ツールを選ぶとそのまま使える。');
     }
     render();
     syncUi();
   }
 
   function performUndo() {
+    if (planState === 'committing') return;
     if (interaction !== 'none') finishActiveInteraction();
     clearPathPreview();
     if (planState !== 'committing') clearPlanPreview({ dropRemote: true });
@@ -1368,6 +1402,7 @@
   }
 
   function performClear() {
+    if (planState === 'committing') return;
     if (interaction !== 'none') finishActiveInteraction();
     cancelMultiPoint();
     clearPathPreview();
@@ -1397,23 +1432,6 @@
       setStatus('MOD登録に失敗したため描画できない。');
       return false;
     }
-  }
-
-  if (els.toggle) {
-    els.toggle.addEventListener('click', () => {
-      if (!editing) {
-        if (!window.trainsworld || typeof window.trainsworld.markModded !== 'function') {
-          setStatus('MOD登録APIがないため開始できない。');
-          return;
-        }
-        if (!consentGranted && !confirm('このMODを使うとゲームのセーブにMOD使用が記録され、ランキング対象外になる可能性がある。実験用の別セーブを開いている場合のみ続行する。')) {
-          return;
-        }
-        consentGranted = true;
-        if (!ensureModMarked()) return;
-      }
-      setEditing(!editing);
-    });
   }
 
   if (els.undo) els.undo.addEventListener('click', performUndo);
@@ -1581,8 +1599,7 @@
     }
 
     ready = true;
-    if (els.toggle) els.toggle.disabled = false;
-    setStatus('描画はこのタブを閉じると消える。');
+    setStatus('通常操作。ツールを選ぶとそのまま使える。');
     panel.bindLayoutObservers(() => mapContainer);
     syncUi();
     return true;

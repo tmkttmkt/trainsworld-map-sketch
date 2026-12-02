@@ -37,8 +37,7 @@
   function computePanelPlacement(viewport, mapRect, obstacles, panelSize) {
     const vw = Math.max(1, Number(viewport && viewport.width) || 1280);
     const vh = Math.max(1, Number(viewport && viewport.height) || 720);
-    const pw = Math.max(160, Number(panelSize && panelSize.width) || 260);
-    const ph = Math.max(40, Number(panelSize && panelSize.height) || 120);
+    const pw = Math.min(Math.max(1, vw - PANEL_MARGIN * 2), Math.max(1, Number(panelSize && panelSize.width) || 268));
 
     const bounds = mapRect && mapRect.width > 0 && mapRect.height > 0
       ? {
@@ -55,7 +54,7 @@
       (r.right - r.left) > 1 && (r.bottom - r.top) > 1
     );
 
-    const baseLeft = clamp(bounds.right - pw - PANEL_MARGIN, PANEL_MARGIN, vw - pw - PANEL_MARGIN);
+    const baseLeft = Math.max(0, vw - pw - PANEL_MARGIN);
     let baseTop = Math.max(bounds.top + OBSTACLE_GAP, PANEL_MARGIN);
 
     // Ensure panel always sits below top-edge bars (#topbar / .map-sky) overlapping our horizontal band
@@ -66,41 +65,22 @@
       }
     }
 
-    const candidates = [{ left: baseLeft, top: baseTop }];
-    // Push down below any overlapping obstacle on the right column
+    // Keep one right-hand column. Only move vertically, never to an obstacle's left.
     let shiftedTop = baseTop;
-    for (let pass = 0; pass < 4; pass++) {
-      const box = { left: baseLeft, top: shiftedTop, right: baseLeft + pw, bottom: shiftedTop + ph };
+    for (let pass = 0; pass <= validObstacles.length; pass++) {
+      const box = { left: baseLeft, top: shiftedTop, right: baseLeft + pw, bottom: shiftedTop + 40 };
       let pushed = false;
       for (const r of validObstacles) {
         if (rectsOverlap(box, r)) {
-          shiftedTop = r.bottom + OBSTACLE_GAP;
+          shiftedTop = Math.max(shiftedTop, r.bottom + OBSTACLE_GAP);
           pushed = true;
         }
       }
       if (!pushed) break;
     }
-    candidates.push({ left: baseLeft, top: shiftedTop });
-
-    // Also try placing to the left of right-side obstacles
-    for (const r of validObstacles) {
-      if (r.right >= baseLeft && r.left > pw + PANEL_MARGIN) {
-        candidates.push({ left: r.left - pw - OBSTACLE_GAP, top: baseTop });
-      }
-    }
-
-    for (const c of candidates) {
-      const left = clamp(c.left, PANEL_MARGIN, vw - pw - PANEL_MARGIN);
-      const top = clamp(c.top, PANEL_MARGIN, vh - ph - PANEL_MARGIN);
-      const box = { left, top, right: left + pw, bottom: top + ph };
-      if (!validObstacles.some(r => rectsOverlap(box, r))) {
-        return { left: Math.round(left), top: Math.round(top) };
-      }
-    }
-
     return {
-      left: Math.round(clamp(baseLeft, PANEL_MARGIN, vw - pw - PANEL_MARGIN)),
-      top: Math.round(clamp(baseTop, PANEL_MARGIN, vh - ph - PANEL_MARGIN))
+      left: baseLeft,
+      top: clamp(shiftedTop, PANEL_MARGIN, vh - 40 - PANEL_MARGIN)
     };
   }
 
@@ -289,7 +269,7 @@
   function createPanel(doc, win) {
     const host = doc.createElement('div');
     host.setAttribute('data-tw-map-sketch', 'panel');
-    host.style.cssText = 'position:fixed;left:12px;top:56px;z-index:2147483640;pointer-events:auto';
+    host.style.cssText = 'position:fixed;right:12px;top:56px;z-index:2147483640;pointer-events:auto';
     const shadow = host.attachShadow({ mode: 'closed' });
 
     const swatchHtml = PRESET_COLOURS.map(c =>
@@ -304,15 +284,14 @@
         </div>
         <p class="status">地図を待機中</p>
         <div class="row primary-row">
-          <button type="button" class="toggle" disabled>描画開始</button>
           <button type="button" class="undo" disabled>元に戻す</button>
           <button type="button" class="clear" disabled>全消去</button>
         </div>
-        <div class="body">
-          <div class="section tools-section hidden">
+          <div class="section tools-section">
             <div class="label"><span>ツール</span></div>
             <div class="row tool-row">
-              <button type="button" class="tool-btn" data-tool="freehand" aria-pressed="true">フリーハンド</button>
+              <button type="button" class="tool-btn" data-tool="none" aria-pressed="true">通常操作</button>
+              <button type="button" class="tool-btn" data-tool="freehand" aria-pressed="false">フリーハンド</button>
               <button type="button" class="tool-btn" data-tool="polyline" aria-pressed="false">折れ線</button>
               <button type="button" class="tool-btn" data-tool="curve" aria-pressed="false">曲線</button>
               <button type="button" class="tool-btn" data-tool="eraser" aria-pressed="false">消しゴム</button>
@@ -320,6 +299,7 @@
               <button type="button" class="tool-btn" data-tool="plan-convert" aria-pressed="false">計画線変換</button>
             </div>
           </div>
+        <div class="body">
           <div class="section stroke-section hidden">
             <div class="label"><span>線の色</span><span class="colour-code">#ff5349</span></div>
             <div class="swatches">
@@ -402,7 +382,6 @@
       panel: panelEl,
       collapseBtn: q('.collapse-btn'),
       status: q('.status'),
-      toggle: q('.toggle'),
       undo: q('.undo'),
       clear: q('.clear'),
       toolsSection: q('.tools-section'),
@@ -506,18 +485,19 @@
         width: widthRect.width || 268 * zoom, height: 40
       });
       if (panelEl) {
-        panelEl.style.maxHeight = `${Math.max(40, (viewport.height - anchor.top - PANEL_MARGIN) / zoom)}px`;
+        let bottom = viewport.height - PANEL_MARGIN;
+        const right = viewport.width - PANEL_MARGIN;
+        for (const r of obstacles) {
+          if (r.left < right && r.right > anchor.left && r.top > anchor.top + 40) {
+            bottom = Math.min(bottom, r.top - OBSTACLE_GAP);
+          }
+        }
+        panelEl.style.maxHeight = `${Math.max(40, (bottom - anchor.top) / zoom)}px`;
         panelEl.style.overflowY = 'auto';
       }
-      const panelRect = host && typeof host.getBoundingClientRect === 'function' ? host.getBoundingClientRect() : null;
-      const panelSize = {
-        width: (panelRect && panelRect.width > 0) ? panelRect.width : 268,
-        height: (panelRect && panelRect.height > 0) ? panelRect.height : (collapsed ? 86 : 280)
-      };
-      const pos = computePanelPlacement(viewport, mapRect, obstacles, panelSize);
-      host.style.left = `${pos.left / zoom}px`;
-      host.style.top = `${pos.top / zoom}px`;
-      host.style.right = 'auto';
+      host.style.left = 'auto';
+      host.style.top = `${anchor.top / zoom}px`;
+      host.style.right = `${PANEL_MARGIN / zoom}px`;
     }
 
     let resizeObserver = null;
@@ -553,20 +533,16 @@
 
     function syncState(state) {
       const editing = !!state.editing;
-      const tool = state.tool || 'freehand';
-      if (els.toggle) {
-        els.toggle.textContent = editing ? '描画終了' : '描画開始';
-        els.toggle.setAttribute('aria-pressed', editing ? 'true' : 'false');
-        if (els.toggle.classList) els.toggle.classList.toggle('on', editing);
-      }
+      const tool = state.tool || 'none';
+      const committing = !!(state.plan && state.plan.status === 'committing');
       if (els.undo) {
-        els.undo.disabled = !state.ready || !state.canUndo;
+        els.undo.disabled = !state.ready || !state.canUndo || committing;
       }
       if (els.clear) {
-        els.clear.disabled = !state.ready || !state.hasStrokes;
+        els.clear.disabled = !state.ready || !state.hasStrokes || committing;
       }
 
-      setSectionHidden(els.toolsSection, !editing);
+      setSectionHidden(els.toolsSection, false);
       setSectionHidden(els.editHint, !editing);
 
       const isDrawTool = tool === 'freehand' || tool === 'polyline' || tool === 'curve';
@@ -577,6 +553,7 @@
       setSectionHidden(els.planSection, !editing || tool !== 'plan-convert');
 
       for (const btn of els.toolBtns) {
+        btn.disabled = !state.ready || committing;
         const active = btn.getAttribute && btn.getAttribute('data-tool') === tool;
         btn.setAttribute('aria-pressed', active ? 'true' : 'false');
         if (btn.classList) btn.classList.toggle('on', active);

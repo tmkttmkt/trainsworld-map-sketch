@@ -114,7 +114,7 @@ function setup(opts = {}) {
     attachShadow() { shadow.parentNode = this; return shadow; }
   }
 
-  const toolBtns = ['freehand', 'polyline', 'curve', 'eraser', 'same-colour', 'plan-convert'].map(t =>
+  const toolBtns = ['none', 'freehand', 'polyline', 'curve', 'eraser', 'same-colour', 'plan-convert'].map(t =>
     new MockElement('button', { 'data-tool': t })
   );
   const swatches = uiMod.PRESET_COLOURS.map(c =>
@@ -125,7 +125,6 @@ function setup(opts = {}) {
     '.panel': new MockElement('div'),
     '.collapse-btn': new MockElement('button'),
     '.status': new MockElement('p'),
-    '.toggle': new MockElement('button'),
     '.undo': new MockElement('button'),
     '.clear': new MockElement('button'),
     '.tools-section': new MockElement('div'),
@@ -234,6 +233,7 @@ function setup(opts = {}) {
   const windowObj = {
     innerWidth: 1280,
     innerHeight: 720,
+    getComputedStyle: () => ({ zoom: String(opts.zoom || 1), display: 'block', visibility: 'visible', opacity: '1' }),
     tw: { map },
     trainsworld: api ? { markModded: () => { marks += 1; } } : {},
     addEventListener(type, fn, options) {
@@ -406,15 +406,172 @@ function setup(opts = {}) {
 }
 
 // 1. Existing baseline contract
+test('TW-000019: all tools are directly available, default game input passes, cancelled or failed selection stays normal', () => {
+  const t = setup();
+  const gameClicks = [];
+  t.window.addEventListener('click', () => gameClicks.push('click'));
+  t.dispatchThroughDom(t.canvas, 'click');
+  assert.deepEqual(gameClicks, ['click']);
+  assert.equal(t.marks(), 0);
+  assert.equal(t.confirmations(), 0);
+  assert.equal(t.toolBtns.none.getAttribute('aria-pressed'), 'true');
+  assert.equal(t.fields['.tools-section'].classList.contains('hidden'), false);
+  assert.doesNotMatch(t.shadow.innerHTML, /描画開始|描画終了|class="toggle"/);
+  t.reject();
+  t.toolBtns.curve.fire('click');
+  assert.equal(t.svg.style.pointerEvents, 'none');
+  assert.equal(t.toolBtns.none.getAttribute('aria-pressed'), 'true');
+  assert.equal(t.marks(), 0);
+  for (const fail of [undefined, () => false, () => { throw new Error('no API'); }]) {
+    const s = setup();
+    s.window.trainsworld.markModded = fail;
+    s.toolBtns.eraser.fire('click');
+    assert.equal(s.svg.style.pointerEvents, 'none');
+    assert.equal(s.toolBtns.none.getAttribute('aria-pressed'), 'true');
+    assert.equal(s.mapHandlers.dragPan.isEnabled(), true);
+  }
+  const s = setup();
+  s.toolBtns.curve.fire('click');
+  assert.equal(s.svg.style.pointerEvents, 'auto');
+  s.toolBtns.eraser.fire('click');
+  assert.equal(s.toolBtns.eraser.getAttribute('aria-pressed'), 'true');
+  assert.equal(s.confirmations(), 1);
+  s.toolBtns.none.fire('click');
+  assert.equal(s.svg.style.pointerEvents, 'none');
+});
+
+test('TW-000019: Escape cancels a draft or selected path before returning to normal, leaving game Undo available afterwards', () => {
+  const t = setup();
+  t.toolBtns.polyline.fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 30, clientY: 40 });
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 100, clientY: 40 });
+  t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Escape' });
+  assert.equal(t.fields['.multi-count'].textContent, '0 点');
+  assert.equal(t.toolBtns.polyline.getAttribute('aria-pressed'), 'true');
+  t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Escape' });
+  assert.equal(t.toolBtns.none.getAttribute('aria-pressed'), 'true');
+  assert.equal(t.svg.style.pointerEvents, 'none');
+  assert.equal(t.dispatchThroughDom(t.canvas, 'keydown', { key: 'z', ctrlKey: true }).defaultPrevented, false);
+  t.toolBtns.freehand.fire('click');
+  drawLine(t);
+  t.toolBtns['same-colour'].fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  assert.equal(t.fields['.path-apply'].disabled, false);
+  t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Escape' });
+  assert.equal(t.fields['.path-apply'].disabled, true);
+  assert.equal(t.toolBtns['same-colour'].getAttribute('aria-pressed'), 'true');
+  t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Escape' });
+  assert.equal(t.toolBtns.none.getAttribute('aria-pressed'), 'true');
+});
+
+test('TW-000019: Escape works with tool-button focus after map input, while panel editors and button activation stay native', () => {
+  const t = setup();
+  t.toolBtns.polyline.fire('click');
+  // Clicking the map does not necessarily move keyboard focus off the button.
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 30, clientY: 40 });
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 100, clientY: 40 });
+  for (const key of ['Enter', ' ']) {
+    assert.equal(t.dispatchThroughDom(t.toolBtns.polyline, 'keydown', { key }).defaultPrevented, false);
+    assert.equal(t.fields['.multi-count'].textContent, '2 点');
+  }
+  for (const editor of [t.fields['.colour-input'], t.fields['.plan-kind'], t.createElement('div')]) {
+    if (editor.tagName === 'DIV') {
+      editor.setAttribute('contenteditable', 'true');
+      t.shadow.append(editor);
+    }
+    const ev = t.dispatchThroughDom(editor, 'keydown', { key: 'Escape' });
+    assert.equal(ev.defaultPrevented, false);
+    assert.equal(t.fields['.multi-count'].textContent, '2 点');
+    assert.equal(t.toolBtns.polyline.getAttribute('aria-pressed'), 'true');
+  }
+  const cancel = t.dispatchThroughDom(t.toolBtns.polyline, 'keydown', { key: 'Escape' });
+  assert.equal(cancel.defaultPrevented, true);
+  assert.equal(t.fields['.multi-count'].textContent, '0 点');
+  assert.equal(t.toolBtns.polyline.getAttribute('aria-pressed'), 'true');
+  const exit = t.dispatchThroughDom(t.toolBtns.polyline, 'keydown', { key: 'Escape' });
+  assert.equal(exit.defaultPrevented, true);
+  assert.equal(t.toolBtns.none.getAttribute('aria-pressed'), 'true');
+  assert.equal(t.svg.style.pointerEvents, 'none');
+  t.toolBtns.freehand.fire('click');
+  drawLine(t);
+  t.dispatchThroughDom(t.toolBtns.freehand, 'keydown', { key: 'Escape' });
+  assert.equal(t.toolBtns.none.getAttribute('aria-pressed'), 'true');
+  assert.equal(committedLines(t).length, 1);
+});
+
+test('TW-000019: right edge remains fixed despite right obstacles, reduced map width, collapse and UI scaling', () => {
+  for (const width of [320, 1280]) {
+    for (const height of [180, 720]) {
+      const pos = uiMod.computePanelPlacement({ width, height },
+        { left: 0, top: 44, right: width / 2, bottom: height, width: width / 2, height: height - 44 },
+        [{ left: width - 300, right: width, top: 40, bottom: height - 40 }],
+        { width: 268, height: 600 });
+      assert.equal(width - (pos.left + 268), 12);
+      assert.ok(pos.top >= 12 && pos.top <= height - 52);
+    }
+  }
+  for (const zoom of [0.75, 1, 1.5, 2]) {
+    const t = setup({ zoom });
+    const assertRight = () => {
+      assert.equal(t.host.style.left, 'auto');
+      assert.equal(Number.parseFloat(t.host.style.right) * zoom, 12);
+    };
+    assertRight();
+    t.toolBtns['plan-convert'].fire('click');
+    assertRight();
+    t.fields['.collapse-btn'].fire('click');
+    assertRight();
+    assert.equal(t.fields['.tools-section'].classList.contains('hidden'), false);
+    t.fields['.collapse-btn'].fire('click');
+    t.window.innerWidth = 320;
+    t.window.innerHeight = 180;
+    t.fireWindow('resize');
+    assertRight();
+    assert.equal(Number.parseFloat(t.fields['.panel'].style.maxWidth) * zoom, 296);
+    assert.equal(t.fields['.panel'].style.overflowY, 'auto');
+  }
+});
+
+test('TW-000019: pending plan commit blocks tool changes, Escape, Undo and clear until its single edit resolves', async () => {
+  const t = setup();
+  let resolveEdit;
+  const tw = attachMockTwPlanApi(t, { onEdit: () => new Promise(resolve => { resolveEdit = resolve; }) });
+  t.toolBtns.freehand.fire('click');
+  drawLine(t, 20, 40, 70, 40);
+  t.toolBtns['plan-convert'].fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 45, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, false);
+  t.fields['.plan-commit'].fire('click');
+  assert.equal(tw.editCalls.length, 1);
+  for (const btn of Object.values(t.toolBtns)) assert.equal(btn.disabled, true);
+  t.toolBtns.none.fire('click');
+  t.toolBtns.eraser.fire('click');
+  t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Escape' });
+  t.dispatchThroughDom(t.canvas, 'keydown', { key: 'z', ctrlKey: true });
+  t.fields['.undo'].fire('click');
+  t.fields['.clear'].fire('click');
+  t.fields['.plan-commit'].fire('click');
+  assert.equal(t.toolBtns['plan-convert'].getAttribute('aria-pressed'), 'true');
+  assert.equal(committedLines(t).length, 1);
+  assert.equal(tw.editCalls.length, 1);
+  resolveEdit({ ok: true });
+  await flushMicrotasks();
+  assert.equal(t.toolBtns.none.disabled, false);
+  t.toolBtns.none.fire('click');
+  assert.equal(t.svg.style.pointerEvents, 'none');
+  assert.equal(committedLines(t).length, 1);
+});
+
 test('drawing is opt-in, follows map movement, and returns input to the game', () => {
   const s = setup();
   assert.equal(s.svg.style.pointerEvents, 'none');
   s.reject();
-  s.fields['.toggle'].fire('click');
+  s.toolBtns.freehand.fire('click');
   assert.equal(s.marks(), 0);
 
   const t = setup();
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   assert.equal(t.marks(), 1);
   assert.equal(t.svg.style.pointerEvents, 'auto');
 
@@ -427,7 +584,7 @@ test('drawing is opt-in, follows map movement, and returns input to the game', (
   t.fireMapEvent('move');
   assert.equal(t.svg.children[0].attrs.points, '15,10 25,20');
 
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.none.fire('click');
   assert.equal(t.svg.style.pointerEvents, 'none');
   t.fields['.undo'].fire('click');
   assert.equal(t.svg.children.length, 0);
@@ -435,7 +592,7 @@ test('drawing is opt-in, follows map movement, and returns input to the game', (
 
 test('drawing cannot start without the mod registration API', () => {
   const s = setup({ api: false });
-  s.fields['.toggle'].fire('click');
+  s.toolBtns.freehand.fire('click');
   assert.equal(s.svg.style.pointerEvents, 'none');
   assert.match(s.fields['.status'].textContent, /API/);
 });
@@ -458,7 +615,7 @@ test('TW-000009: blocks game capture/click/contextmenu in edit mode, allows whee
   gameReceived.length = 0;
 
   // Enter edit mode
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   assert.equal(t.mapHandlers.dragPan.isEnabled(), false);
   assert.equal(t.mapHandlers.boxZoom.isEnabled(), false);
   assert.equal(t.mapHandlers.dragRotate.isEnabled(), false);
@@ -481,7 +638,7 @@ test('TW-000009: blocks game capture/click/contextmenu in edit mode, allows whee
   assert.equal(hostEv.defaultPrevented, false);
 
   // Exit edit mode: restore only originally enabled handlers (never enable dragRotate or doubleClickZoom)
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.none.fire('click');
   assert.equal(t.mapHandlers.dragPan.isEnabled(), true);
   assert.equal(t.mapHandlers.boxZoom.isEnabled(), true);
   assert.equal(t.mapHandlers.dragRotate.isEnabled(), false);
@@ -496,7 +653,7 @@ test('TW-000009: blocks game capture/click/contextmenu in edit mode, allows whee
 
 test('TW-000009: right-drag pans map via panBy and safely interrupts active left-drag drawing without connecting stray line', () => {
   const t = setup();
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
 
   // Start left drawing
   t.dispatchThroughDom(t.svg, 'pointerdown', { button: 0, pointerId: 1, clientX: 50, clientY: 60 });
@@ -556,7 +713,7 @@ test('TW-000011: colour normalization and per-stroke colour/width isolation', ()
   assert.equal(geom.normalizeColour('invalid'), '#ff5349');
 
   const t = setup();
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
 
   // Stroke 1: default #ff5349, width 4
   t.svg.fire('pointerdown', { clientX: 20, clientY: 30 });
@@ -626,7 +783,7 @@ test('TW-000012: partial eraser splits middle of sparse line, leaves untouched s
 
   // End-to-end UI eraser + Undo test
   const t = setup();
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   t.svg.fire('pointerdown', { clientX: 20, clientY: 70 });
   t.svg.fire('pointermove', { clientX: 220, clientY: 70 });
   t.svg.fire('pointerup');
@@ -685,7 +842,7 @@ test('TW-000013: same-colour path follows endpoint continuation only, ignores X-
 
   // Two-step UI preview + zoom invariance + apply + undo
   const t = setup();
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   // Draw two connected red strokes and one blue stroke
   t.svg.fire('pointerdown', { clientX: 20, clientY: 50 });
   t.svg.fire('pointermove', { clientX: 70, clientY: 50 });
@@ -726,7 +883,7 @@ test('TW-000013: same-colour path follows endpoint continuation only, ignores X-
 // 7. TW-000015: Multi-point polyline and Catmull-Rom smooth curve
 test('TW-000015: multi-point polyline and smooth curve support add, step-back, cancel, commit, and partial erase', () => {
   const t = setup();
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
 
   // Polyline with 3 points, step back 1, add 1, commit
   t.toolBtns.polyline.fire('click');
@@ -788,7 +945,7 @@ test('TW-000009 regression: capture owns Undo/Redo even with no history and rele
   t.window.addEventListener('keydown', e => gameKeys.push([e.key, e.defaultPrevented]));
   const capturedByGame = [];
   t.document.addEventListener('keydown', e => capturedByGame.push(e.key), { capture: true });
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   drawLine(t);
   assert.equal(committedLines(t).length, 1);
   const undo = t.dispatchThroughDom(t.canvas, 'keydown', { key: 'z', ctrlKey: true });
@@ -807,17 +964,17 @@ test('TW-000009 regression: capture owns Undo/Redo even with no history and rele
   assert.deepEqual(gameKeys, []);
   assert.deepEqual(capturedByGame, []);
 
-  for (const key of ['a', '+', 'Escape']) {
+  for (const key of ['a', '+']) {
     assert.equal(t.dispatchThroughDom(t.canvas, 'keydown', { key }).defaultPrevented, false);
   }
-  assert.deepEqual(gameKeys.map(k => k[0]), ['a', '+', 'Escape']);
-  t.fields['.toggle'].fire('click');
+  assert.deepEqual(gameKeys.map(k => k[0]), ['a', '+']);
+  t.toolBtns.none.fire('click');
   gameKeys.length = 0;
   assert.equal(t.dispatchThroughDom(t.canvas, 'keydown', { key: 'z', ctrlKey: true }).defaultPrevented, false);
   assert.deepEqual(gameKeys, [['z', false]]);
   // Rebinding does not leave a stale key listener behind.
-  t.fields['.toggle'].fire('click');
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
+  t.toolBtns.none.fire('click');
   t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Enter' });
   assert.deepEqual(gameKeys, [['z', false], ['Enter', false]]);
 });
@@ -827,9 +984,9 @@ test('TW-000009/15 regression: multi-point keys are consumed in capture, includi
     const t = setup();
     const gameKeys = [];
     t.window.addEventListener('keydown', e => gameKeys.push(e.key));
-    t.fields['.toggle'].fire('click');
+    t.toolBtns.freehand.fire('click');
     t.toolBtns[mode].fire('click');
-    for (const key of ['Enter', 'Backspace', 'Escape']) {
+    for (const key of ['Enter', 'Backspace']) {
       assert.equal(t.dispatchThroughDom(t.canvas, 'keydown', { key }).defaultPrevented, true);
     }
     const point = (clientX, clientY) => t.dispatchThroughDom(t.svg, 'pointerdown', { clientX, clientY });
@@ -856,7 +1013,7 @@ test('TW-000009 regression: closed-shadow native inputs retain key targets/defau
     outsideTargets.push(e.target);
     assert.equal(e.composedPath().includes(t.shadow), false);
   }, { capture: true });
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   drawLine(t);
   t.toolBtns.polyline.fire('click');
   const nativeNodes = ['input', 'textarea', 'select', 'div'].map(tag => t.createElement(tag));
@@ -887,7 +1044,7 @@ test('TW-000009 regression: closed-shadow native inputs retain key targets/defau
   const buttonKey = t.dispatchThroughDom(t.fields['.multi-cancel'], 'keydown', { key: 'Enter' });
   assert.equal(buttonKey.defaultPrevented, false);
   assert.deepEqual(gameKeys, []);
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.none.fire('click');
   t.dispatchThroughDom(nativeNodes[0], 'keydown', { key: 'z', ctrlKey: true });
   assert.deepEqual(gameKeys, ['z']);
 });
@@ -896,7 +1053,7 @@ test('TW-000015 regression: complete double-click sequences create neither dupli
   for (const mode of ['polyline', 'curve']) {
     for (const jitter of [0, 1]) {
       const t = setup();
-      t.fields['.toggle'].fire('click');
+      t.toolBtns.freehand.fire('click');
       t.toolBtns[mode].fire('click');
       function click(x, y, count = 1) {
         t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: x, clientY: y, detail: 0 });
@@ -977,7 +1134,7 @@ test('MOD regression: idempotent API is rechecked at gesture/commit/start bounda
     calls += 1;
     markedGames.add(game);
   };
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   assert.equal(t.confirmations(), 1);
   assert.equal(calls, 1);
   t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 20, clientY: 40 });
@@ -998,9 +1155,9 @@ test('MOD regression: idempotent API is rechecked at gesture/commit/start bounda
   game = 'D';
   t.fields['.multi-commit'].fire('click');
   assert.equal(markedGames.has('D'), true);
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.none.fire('click');
   game = 'E';
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   assert.equal(markedGames.has('E'), true);
   assert.equal(t.confirmations(), 1);
   assert.equal(committedLines(t).length, 3);
@@ -1010,18 +1167,18 @@ test('MOD regression: missing/throwing/refusing API prevents new strokes, active
   const failures = [undefined, () => { throw new Error('unavailable'); }, () => false];
   for (const failure of failures) {
     const t = setup();
-    t.fields['.toggle'].fire('click');
+    t.toolBtns.freehand.fire('click');
     drawLine(t);
     t.window.trainsworld.markModded = failure;
     drawLine(t, 20, 80, 100, 80);
     assert.equal(committedLines(t).length, 1);
-    t.fields['.toggle'].fire('click');
-    t.fields['.toggle'].fire('click');
+    t.toolBtns.none.fire('click');
+    t.toolBtns.freehand.fire('click');
     assert.equal(t.svg.style.pointerEvents, 'none');
     assert.match(t.fields['.status'].textContent, /MOD登録/);
     assert.equal(t.mapHandlers.dragPan.isEnabled(), true);
     t.window.trainsworld.markModded = () => {};
-    t.fields['.toggle'].fire('click');
+    t.toolBtns.freehand.fire('click');
     assert.equal(t.svg.style.pointerEvents, 'auto');
     // Fail between freehand down and up: discard the unregistered draft.
     t.dispatchThroughDom(t.svg, 'pointerdown');
@@ -1140,9 +1297,9 @@ function attachMockTwPlanApi(t, opts = {}) {
   };
 }
 
-test('TW-000017 unit: manifest v0.3.1 load order and 4 track kinds RouteAsk contract', () => {
+test('TW-000017 unit: manifest v0.3.2 load order and 4 track kinds RouteAsk contract', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.version, '0.3.1');
+  assert.equal(manifest.version, '0.3.2');
   const scripts = manifest.content_scripts[0].js;
   assert.ok(scripts.includes('plan.js'));
   assert.ok(scripts.indexOf('plan.js') < scripts.indexOf('sketch.js'));
@@ -1243,7 +1400,7 @@ test('TW-000017 unit: path orientation, closed loop stop, RDP/adaptive subdivisi
 test('TW-000017 mock: 4 track kinds preview->single edit commit, original preservation by default, optional erase with Undo', async () => {
   const t = setup();
   const twMock = attachMockTwPlanApi(t, { heights: [0, 8, -6] });
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
 
   // Draw a straight horizontal stroke (~5.5km in mock projection: 0.05 deg)
   drawLine(t, 20, 40, 70, 40);
@@ -1338,7 +1495,7 @@ test('TW-000017 mock: real PreviewAnswer.pts error triggers bounded adaptive re-
       cb({ ok: true, cost: 1500, lengthM: 300, issues: [], pts: new Float32Array(pts), marks: new Float32Array([]) });
     }
   });
-  t1.fields['.toggle'].fire('click');
+  t1.toolBtns.freehand.fire('click');
   t1.toolBtns.polyline.fire('click');
   t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 20, clientY: 40 });
   t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 40, clientY: 40 });
@@ -1368,7 +1525,7 @@ test('TW-000017 mock: real PreviewAnswer.pts error triggers bounded adaptive re-
       });
     }
   });
-  t2.fields['.toggle'].fire('click');
+  t2.toolBtns.freehand.fire('click');
   drawLine(t2, 20, 40, 80, 40);
   t2.toolBtns['plan-convert'].fire('click');
   t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 50, clientY: 40 });
@@ -1387,7 +1544,7 @@ test('TW-000017 mock: ramp ON blocks flat crossing fallback with red marker; ram
     flatMarkPack: [4000, 2000],
     flatMarkCode: 0.1
   });
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   drawLine(t, 20, 40, 80, 40);
   t.toolBtns['plan-convert'].fire('click');
 
@@ -1415,7 +1572,7 @@ test('TW-000017 mock: ramp ON blocks flat crossing fallback with red marker; ram
 test('TW-000017 mock: closed loop stops before preview; Geom:RadiusTooSmall retries at most twice then blocks', async () => {
   const t = setup();
   const twMock = attachMockTwPlanApi(t);
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   t.toolBtns.polyline.fire('click');
   t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 20, clientY: 40 });
   t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 60, clientY: 40 });
@@ -1438,7 +1595,7 @@ test('TW-000017 mock: closed loop stops before preview; Geom:RadiusTooSmall retr
       cb({ ok: false, issues: ['Geom:RadiusTooSmall'], pts: [], marks: [] });
     }
   });
-  t2.fields['.toggle'].fire('click');
+  t2.toolBtns.freehand.fire('click');
   t2.toolBtns.polyline.fire('click');
   t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 20, clientY: 40 });
   t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 40, clientY: 80 });
@@ -1462,7 +1619,7 @@ test('TW-000017 mock: stale preview discarded, timeout calls dropPreview, anchor
       pending.push({ ask, cb, helpers });
     }
   });
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   drawLine(t, 20, 40, 80, 40);
   t.toolBtns['plan-convert'].fire('click');
 
@@ -1531,7 +1688,7 @@ test('TW-000017 mock: world.version change blocks commit, double-click prevents 
   // 1. World version change blocks commit without calling client.edit
   const t = setup();
   const twMock = attachMockTwPlanApi(t);
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   drawLine(t, 20, 40, 80, 40);
   t.toolBtns['plan-convert'].fire('click');
   t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
@@ -1553,7 +1710,7 @@ test('TW-000017 mock: world.version change blocks commit, double-click prevents 
       return new Promise(resolve => { resolveEdit = resolve; });
     }
   });
-  t2.fields['.toggle'].fire('click');
+  t2.toolBtns.freehand.fire('click');
   drawLine(t2, 20, 40, 80, 40);
   t2.toolBtns['plan-convert'].fire('click');
   t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 50, clientY: 40 });
@@ -1570,7 +1727,7 @@ test('TW-000017 mock: world.version change blocks commit, double-click prevents 
   attachMockTwPlanApi(t3, {
     onEdit() { return Promise.reject(new Error('sim rejected')); }
   });
-  t3.fields['.toggle'].fire('click');
+  t3.toolBtns.freehand.fire('click');
   drawLine(t3, 20, 40, 80, 40);
   t3.toolBtns['plan-convert'].fire('click');
   t3.fields['.plan-erase'].checked = true;
@@ -1584,7 +1741,7 @@ test('TW-000017 mock: world.version change blocks commit, double-click prevents 
 
   // 4. Missing window.tw.client blocks cleanly and preserves strokes
   const t4 = setup();
-  t4.fields['.toggle'].fire('click');
+  t4.toolBtns.freehand.fire('click');
   drawLine(t4, 20, 40, 80, 40);
   t4.toolBtns['plan-convert'].fire('click');
   t4.dispatchThroughDom(t4.svg, 'pointerdown', { clientX: 50, clientY: 40 });
@@ -1596,7 +1753,7 @@ test('TW-000017 mock: world.version change blocks commit, double-click prevents 
   // 5. markModded failure before commit blocks edit and preserves strokes
   const t5 = setup();
   const tw5 = attachMockTwPlanApi(t5);
-  t5.fields['.toggle'].fire('click');
+  t5.toolBtns.freehand.fire('click');
   drawLine(t5, 20, 40, 80, 40);
   t5.toolBtns['plan-convert'].fire('click');
   t5.dispatchThroughDom(t5.svg, 'pointerdown', { clientX: 50, clientY: 40 });
@@ -1619,7 +1776,7 @@ test('TW-000017 regression: stale response A after B starts does not clear B tim
       return p;
     }
   });
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   drawLine(t, 20, 40, 80, 40);
   t.toolBtns['plan-convert'].fire('click');
 
@@ -1716,7 +1873,7 @@ test('TW-000017 regression: mid-preview world/frame change blocks commit instead
   let currentFrame = { kind: 'local', lon: 132.455, lat: 34.385 };
   t1.window.tw.frame = () => ({ ...currentFrame });
 
-  t1.fields['.toggle'].fire('click');
+  t1.toolBtns.freehand.fire('click');
   drawLine(t1, 20, 40, 80, 40);
   t1.toolBtns['plan-convert'].fire('click');
   t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 50, clientY: 40 });
@@ -1794,7 +1951,7 @@ test('TW-000017 regression: client.edit ambiguous/undefined responses are not tr
         return Promise.resolve(ambiguousResult);
       }
     });
-    t.fields['.toggle'].fire('click');
+    t.toolBtns.freehand.fire('click');
     drawLine(t, 20, 40, 80, 40);
     t.toolBtns['plan-convert'].fire('click');
     // Turn eraseOriginal ON to prove ambiguous response does NOT erase original strokes
@@ -1840,7 +1997,7 @@ test('TW-000018 regression: rough sketch with 22.8m (>20m) valid preview enables
       });
     }
   });
-  t.fields['.toggle'].fire('click');
+  t.toolBtns.freehand.fire('click');
   drawLine(t, 20, 40, 80, 40);
   t.toolBtns['plan-convert'].fire('click');
   t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
@@ -1885,7 +2042,7 @@ test('TW-000018 regression: subsequent refinement failure, error degradation, or
       cb({ ok: false, issues: ['Geom:RadiusTooSmall'], pts: [], marks: [] });
     }
   });
-  t1.fields['.toggle'].fire('click');
+  t1.toolBtns.freehand.fire('click');
   t1.toolBtns.polyline.fire('click');
   t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 20, clientY: 40 });
   t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 40, clientY: 40 });
@@ -1950,7 +2107,7 @@ test('TW-000018 regression: subsequent refinement failure, error degradation, or
       });
     }
   });
-  t2.fields['.toggle'].fire('click');
+  t2.toolBtns.freehand.fire('click');
   t2.toolBtns.polyline.fire('click');
   t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 20, clientY: 40 });
   t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 35, clientY: 40 });
@@ -1984,7 +2141,7 @@ test('TW-000018 regression: genuine preview failure, ramp-ON flat fallback witho
       cb({ ok: false, issues: ['Route:NoPath'], pts: [], marks: [] });
     }
   });
-  t1.fields['.toggle'].fire('click');
+  t1.toolBtns.freehand.fire('click');
   drawLine(t1, 20, 40, 80, 40);
   t1.toolBtns['plan-convert'].fire('click');
   t1.dispatchThroughDom(t1.svg, 'pointerdown', { clientX: 50, clientY: 40 });
@@ -2001,7 +2158,7 @@ test('TW-000018 regression: genuine preview failure, ramp-ON flat fallback witho
     flatMarkPack: [4000, 2000],
     flatMarkCode: 0.2
   });
-  t2.fields['.toggle'].fire('click');
+  t2.toolBtns.freehand.fire('click');
   drawLine(t2, 20, 40, 80, 40);
   t2.toolBtns['plan-convert'].fire('click');
   t2.dispatchThroughDom(t2.svg, 'pointerdown', { clientX: 50, clientY: 40 });
@@ -2033,7 +2190,7 @@ test('TW-000018 regression: genuine preview failure, ramp-ON flat fallback witho
       // Call #2 intentionally never calls cb -> triggers timeout
     }
   });
-  t3.fields['.toggle'].fire('click');
+  t3.toolBtns.freehand.fire('click');
   t3.toolBtns.polyline.fire('click');
   t3.dispatchThroughDom(t3.svg, 'pointerdown', { clientX: 20, clientY: 40 });
   t3.dispatchThroughDom(t3.svg, 'pointerdown', { clientX: 50, clientY: 40 });
@@ -2072,7 +2229,7 @@ test('TW-000018 regression: genuine preview failure, ramp-ON flat fallback witho
       pending4 = { ask, cb, helpers };
     }
   });
-  t4.fields['.toggle'].fire('click');
+  t4.toolBtns.freehand.fire('click');
   t4.toolBtns.polyline.fire('click');
   t4.dispatchThroughDom(t4.svg, 'pointerdown', { clientX: 20, clientY: 40 });
   t4.dispatchThroughDom(t4.svg, 'pointerdown', { clientX: 50, clientY: 40 });
