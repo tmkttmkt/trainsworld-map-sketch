@@ -73,6 +73,12 @@ function setup(opts = {}) {
       this.children = [];
       this.append(...nodes);
     }
+    remove() {
+      if (this.parentNode && Array.isArray(this.parentNode.children)) {
+        this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+      }
+      this.parentNode = null;
+    }
     contains(node) {
       let cur = node;
       while (cur) {
@@ -114,7 +120,7 @@ function setup(opts = {}) {
     attachShadow() { shadow.parentNode = this; return shadow; }
   }
 
-  const toolBtns = ['none', 'freehand', 'polyline', 'curve', 'eraser', 'same-colour', 'plan-convert'].map(t =>
+  const toolBtns = ['freehand', 'polyline', 'curve', 'eraser', 'same-colour', 'plan-convert'].map(t =>
     new MockElement('button', { 'data-tool': t })
   );
   const swatches = uiMod.PRESET_COLOURS.map(c =>
@@ -175,6 +181,8 @@ function setup(opts = {}) {
   shadow.append(...Object.values(singleFields), ...toolBtns, ...swatches);
 
   const root = new MockElement('html');
+  if (opts.choosing) root.classList.add('choosing');
+  if (opts.uiHidden) root.classList.add('ui-hidden');
   const mapContainer = new MockElement('div');
   const canvasContainer = new MockElement('div');
   const canvas = new MockElement('canvas');
@@ -229,12 +237,30 @@ function setup(opts = {}) {
 
   const winListeners = [];
   const docListeners = [];
+  const mutationObservers = [];
+
+  class MockMutationObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.target = null;
+      this.connected = false;
+      mutationObservers.push(this);
+    }
+    observe(target) {
+      this.target = target;
+      this.connected = true;
+    }
+    disconnect() {
+      this.connected = false;
+    }
+  }
 
   const windowObj = {
     innerWidth: 1280,
     innerHeight: 720,
+    MutationObserver: MockMutationObserver,
     getComputedStyle: () => ({ zoom: String(opts.zoom || 1), display: 'block', visibility: 'visible', opacity: '1' }),
-    tw: { map },
+    tw: opts.noMap ? {} : { map },
     trainsworld: api ? { markModded: () => { marks += 1; } } : {},
     addEventListener(type, fn, options) {
       const capture = typeof options === 'boolean' ? options : !!(options && options.capture);
@@ -270,12 +296,21 @@ function setup(opts = {}) {
 
   const timers = new Map();
   let nextTimerId = 1;
+  const intervals = new Map();
+  let nextIntervalId = 1;
   const ctx = {
     window: windowObj,
     document: documentObj,
     confirm: () => { confirmations += 1; return accept; },
-    setInterval() { throw new Error('unexpected wait'); },
-    clearInterval() {},
+    setInterval(fn, ms) {
+      if (!opts.allowInterval) throw new Error('unexpected wait');
+      const id = nextIntervalId++;
+      intervals.set(id, { fn, ms });
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+    },
     setTimeout(fn, ms) {
       const id = nextTimerId++;
       timers.set(id, { fn, ms });
@@ -379,12 +414,26 @@ function setup(opts = {}) {
     createElement: tag => new MockElement(tag),
     shadow,
     svg,
+    getSvg: () => canvasContainer.children.find(c => c.tagName === 'SVG') || null,
+    map,
     canvas,
     mapContainer,
+    root,
     mapHandlers,
     panCalls,
     fireMapEvent(name) { (mapEventHandlers[name] || []).forEach(fn => fn()); },
     dispatchThroughDom,
+    triggerRootMutation() {
+      for (const obs of [...mutationObservers]) {
+        if (obs.connected && obs.target === root) obs.cb([{ type: 'attributes', target: root }]);
+      }
+    },
+    tickIntervals(times = 1) {
+      for (let i = 0; i < times; i++) {
+        for (const [, entry] of [...intervals.entries()]) entry.fn();
+      }
+    },
+    activeIntervalCount: () => intervals.size,
     fireWindow(type, extra = {}) {
       const ev = { type, key: '', preventDefault() {}, ...extra };
       for (const l of [...winListeners]) {
@@ -405,6 +454,12 @@ function setup(opts = {}) {
   };
 }
 
+function assertNoToolActive(t) {
+  for (const btn of Object.values(t.toolBtns)) {
+    assert.equal(btn.getAttribute('aria-pressed'), 'false');
+  }
+}
+
 // 1. Existing baseline contract
 test('TW-000019: all tools are directly available, default game input passes, cancelled or failed selection stays normal', () => {
   const t = setup();
@@ -414,20 +469,20 @@ test('TW-000019: all tools are directly available, default game input passes, ca
   assert.deepEqual(gameClicks, ['click']);
   assert.equal(t.marks(), 0);
   assert.equal(t.confirmations(), 0);
-  assert.equal(t.toolBtns.none.getAttribute('aria-pressed'), 'true');
+  assertNoToolActive(t);
   assert.equal(t.fields['.tools-section'].classList.contains('hidden'), false);
-  assert.doesNotMatch(t.shadow.innerHTML, /描画開始|描画終了|class="toggle"/);
+  assert.doesNotMatch(t.shadow.innerHTML, /描画開始|描画終了|class="toggle"|data-tool="none"/);
   t.reject();
   t.toolBtns.curve.fire('click');
   assert.equal(t.svg.style.pointerEvents, 'none');
-  assert.equal(t.toolBtns.none.getAttribute('aria-pressed'), 'true');
+  assertNoToolActive(t);
   assert.equal(t.marks(), 0);
   for (const fail of [undefined, () => false, () => { throw new Error('no API'); }]) {
     const s = setup();
     s.window.trainsworld.markModded = fail;
     s.toolBtns.eraser.fire('click');
     assert.equal(s.svg.style.pointerEvents, 'none');
-    assert.equal(s.toolBtns.none.getAttribute('aria-pressed'), 'true');
+    assertNoToolActive(s);
     assert.equal(s.mapHandlers.dragPan.isEnabled(), true);
   }
   const s = setup();
@@ -436,7 +491,8 @@ test('TW-000019: all tools are directly available, default game input passes, ca
   s.toolBtns.eraser.fire('click');
   assert.equal(s.toolBtns.eraser.getAttribute('aria-pressed'), 'true');
   assert.equal(s.confirmations(), 1);
-  s.toolBtns.none.fire('click');
+  s.toolBtns.eraser.fire('click');
+  assertNoToolActive(s);
   assert.equal(s.svg.style.pointerEvents, 'none');
 });
 
@@ -449,7 +505,7 @@ test('TW-000019: Escape cancels a draft or selected path before returning to nor
   assert.equal(t.fields['.multi-count'].textContent, '0 点');
   assert.equal(t.toolBtns.polyline.getAttribute('aria-pressed'), 'true');
   t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Escape' });
-  assert.equal(t.toolBtns.none.getAttribute('aria-pressed'), 'true');
+  assertNoToolActive(t);
   assert.equal(t.svg.style.pointerEvents, 'none');
   assert.equal(t.dispatchThroughDom(t.canvas, 'keydown', { key: 'z', ctrlKey: true }).defaultPrevented, false);
   t.toolBtns.freehand.fire('click');
@@ -461,7 +517,7 @@ test('TW-000019: Escape cancels a draft or selected path before returning to nor
   assert.equal(t.fields['.path-apply'].disabled, true);
   assert.equal(t.toolBtns['same-colour'].getAttribute('aria-pressed'), 'true');
   t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Escape' });
-  assert.equal(t.toolBtns.none.getAttribute('aria-pressed'), 'true');
+  assertNoToolActive(t);
 });
 
 test('TW-000019: Escape works with tool-button focus after map input, while panel editors and button activation stay native', () => {
@@ -490,16 +546,16 @@ test('TW-000019: Escape works with tool-button focus after map input, while pane
   assert.equal(t.toolBtns.polyline.getAttribute('aria-pressed'), 'true');
   const exit = t.dispatchThroughDom(t.toolBtns.polyline, 'keydown', { key: 'Escape' });
   assert.equal(exit.defaultPrevented, true);
-  assert.equal(t.toolBtns.none.getAttribute('aria-pressed'), 'true');
+  assertNoToolActive(t);
   assert.equal(t.svg.style.pointerEvents, 'none');
   t.toolBtns.freehand.fire('click');
   drawLine(t);
   t.dispatchThroughDom(t.toolBtns.freehand, 'keydown', { key: 'Escape' });
-  assert.equal(t.toolBtns.none.getAttribute('aria-pressed'), 'true');
+  assertNoToolActive(t);
   assert.equal(committedLines(t).length, 1);
 });
 
-test('TW-000019: right edge remains fixed despite right obstacles, reduced map width, collapse and UI scaling', () => {
+test('TW-000019: right edge remains fixed despite right obstacles, reduced map width, collapse and UI scaling without inner scroll', () => {
   for (const width of [320, 1280]) {
     for (const height of [180, 720]) {
       const pos = uiMod.computePanelPlacement({ width, height },
@@ -528,11 +584,14 @@ test('TW-000019: right edge remains fixed despite right obstacles, reduced map w
     t.fireWindow('resize');
     assertRight();
     assert.equal(Number.parseFloat(t.fields['.panel'].style.maxWidth) * zoom, 296);
-    assert.equal(t.fields['.panel'].style.overflowY, 'auto');
+    assert.equal(t.fields['.panel'].style.maxHeight, undefined);
+    assert.equal(t.fields['.panel'].style.overflowY, undefined);
+    assert.equal(t.fields['.panel'].style.overflow, undefined);
+    assert.doesNotMatch(t.shadow.innerHTML, /overflow\s*:|overflow-y\s*:|max-height\s*:/i);
   }
 });
 
-test('TW-000019: pending plan commit blocks tool changes, Escape, Undo and clear until its single edit resolves', async () => {
+test('TW-000019: pending plan commit blocks tool changes, re-click toggle, Escape, Undo and clear until its single edit resolves', async () => {
   const t = setup();
   let resolveEdit;
   const tw = attachMockTwPlanApi(t, { onEdit: () => new Promise(resolve => { resolveEdit = resolve; }) });
@@ -545,7 +604,7 @@ test('TW-000019: pending plan commit blocks tool changes, Escape, Undo and clear
   t.fields['.plan-commit'].fire('click');
   assert.equal(tw.editCalls.length, 1);
   for (const btn of Object.values(t.toolBtns)) assert.equal(btn.disabled, true);
-  t.toolBtns.none.fire('click');
+  t.toolBtns['plan-convert'].fire('click');
   t.toolBtns.eraser.fire('click');
   t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Escape' });
   t.dispatchThroughDom(t.canvas, 'keydown', { key: 'z', ctrlKey: true });
@@ -557,8 +616,9 @@ test('TW-000019: pending plan commit blocks tool changes, Escape, Undo and clear
   assert.equal(tw.editCalls.length, 1);
   resolveEdit({ ok: true });
   await flushMicrotasks();
-  assert.equal(t.toolBtns.none.disabled, false);
-  t.toolBtns.none.fire('click');
+  assert.equal(t.toolBtns['plan-convert'].disabled, false);
+  t.toolBtns['plan-convert'].fire('click');
+  assertNoToolActive(t);
   assert.equal(t.svg.style.pointerEvents, 'none');
   assert.equal(committedLines(t).length, 1);
 });
@@ -584,7 +644,7 @@ test('drawing is opt-in, follows map movement, and returns input to the game', (
   t.fireMapEvent('move');
   assert.equal(t.svg.children[0].attrs.points, '15,10 25,20');
 
-  t.toolBtns.none.fire('click');
+  t.toolBtns.freehand.fire('click');
   assert.equal(t.svg.style.pointerEvents, 'none');
   t.fields['.undo'].fire('click');
   assert.equal(t.svg.children.length, 0);
@@ -638,7 +698,7 @@ test('TW-000009: blocks game capture/click/contextmenu in edit mode, allows whee
   assert.equal(hostEv.defaultPrevented, false);
 
   // Exit edit mode: restore only originally enabled handlers (never enable dragRotate or doubleClickZoom)
-  t.toolBtns.none.fire('click');
+  t.toolBtns.freehand.fire('click');
   assert.equal(t.mapHandlers.dragPan.isEnabled(), true);
   assert.equal(t.mapHandlers.boxZoom.isEnabled(), true);
   assert.equal(t.mapHandlers.dragRotate.isEnabled(), false);
@@ -968,13 +1028,13 @@ test('TW-000009 regression: capture owns Undo/Redo even with no history and rele
     assert.equal(t.dispatchThroughDom(t.canvas, 'keydown', { key }).defaultPrevented, false);
   }
   assert.deepEqual(gameKeys.map(k => k[0]), ['a', '+']);
-  t.toolBtns.none.fire('click');
+  t.toolBtns.freehand.fire('click');
   gameKeys.length = 0;
   assert.equal(t.dispatchThroughDom(t.canvas, 'keydown', { key: 'z', ctrlKey: true }).defaultPrevented, false);
   assert.deepEqual(gameKeys, [['z', false]]);
   // Rebinding does not leave a stale key listener behind.
   t.toolBtns.freehand.fire('click');
-  t.toolBtns.none.fire('click');
+  t.toolBtns.freehand.fire('click');
   t.dispatchThroughDom(t.canvas, 'keydown', { key: 'Enter' });
   assert.deepEqual(gameKeys, [['z', false], ['Enter', false]]);
 });
@@ -1044,7 +1104,7 @@ test('TW-000009 regression: closed-shadow native inputs retain key targets/defau
   const buttonKey = t.dispatchThroughDom(t.fields['.multi-cancel'], 'keydown', { key: 'Enter' });
   assert.equal(buttonKey.defaultPrevented, false);
   assert.deepEqual(gameKeys, []);
-  t.toolBtns.none.fire('click');
+  t.toolBtns.polyline.fire('click');
   t.dispatchThroughDom(nativeNodes[0], 'keydown', { key: 'z', ctrlKey: true });
   assert.deepEqual(gameKeys, ['z']);
 });
@@ -1155,7 +1215,7 @@ test('MOD regression: idempotent API is rechecked at gesture/commit/start bounda
   game = 'D';
   t.fields['.multi-commit'].fire('click');
   assert.equal(markedGames.has('D'), true);
-  t.toolBtns.none.fire('click');
+  t.toolBtns.polyline.fire('click');
   game = 'E';
   t.toolBtns.freehand.fire('click');
   assert.equal(markedGames.has('E'), true);
@@ -1172,7 +1232,7 @@ test('MOD regression: missing/throwing/refusing API prevents new strokes, active
     t.window.trainsworld.markModded = failure;
     drawLine(t, 20, 80, 100, 80);
     assert.equal(committedLines(t).length, 1);
-    t.toolBtns.none.fire('click');
+    t.toolBtns.freehand.fire('click');
     t.toolBtns.freehand.fire('click');
     assert.equal(t.svg.style.pointerEvents, 'none');
     assert.match(t.fields['.status'].textContent, /MOD登録/);
@@ -1297,9 +1357,9 @@ function attachMockTwPlanApi(t, opts = {}) {
   };
 }
 
-test('TW-000017 unit: manifest v0.3.2 load order and 4 track kinds RouteAsk contract', () => {
+test('TW-000017 unit: manifest v0.3.3 load order and 4 track kinds RouteAsk contract', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.version, '0.3.2');
+  assert.equal(manifest.version, '0.3.3');
   const scripts = manifest.content_scripts[0].js;
   assert.ok(scripts.includes('plan.js'));
   assert.ok(scripts.indexOf('plan.js') < scripts.indexOf('sketch.js'));
@@ -2245,4 +2305,175 @@ test('TW-000018 regression: genuine preview failure, ramp-ON flat fallback witho
   assert.equal(t4.fields['.plan-commit'].disabled, true);
   assert.match(t4.fields['.plan-warning'].textContent, /再プレビュー/);
   assert.equal(tw4.editCalls.length, 0);
+});
+
+// ============================================================================
+// TW-000020: Short tool names, re-click toggle, title/no-map hide, no scroll
+// ============================================================================
+
+test('TW-000020: all 6 tools toggle off on second click with game input restored, switch directly to another tool, and use updated tool labels', () => {
+  const t = setup();
+  const gameClicks = [];
+  const gameKeys = [];
+  t.window.addEventListener('click', () => gameClicks.push('click'));
+  t.window.addEventListener('keydown', e => gameKeys.push(e.key));
+
+  // Updated user-facing names and no "none" button
+  assert.equal(t.toolBtns.none, undefined);
+  assert.doesNotMatch(t.shadow.innerHTML, /data-tool="none"|通常操作<\/button>|同色経路消し|計画線変換/);
+  assert.match(t.shadow.innerHTML, /data-tool="same-colour"[^>]*>まとめ消し</);
+  assert.match(t.shadow.innerHTML, /data-tool="plan-convert"[^>]*>計画にする</);
+  assert.match(t.shadow.innerHTML, /つながった同色の線が対象/);
+
+  const allTools = ['freehand', 'polyline', 'curve', 'eraser', 'same-colour', 'plan-convert'];
+  for (const name of allTools) {
+    t.toolBtns[name].fire('click');
+    assert.equal(t.toolBtns[name].getAttribute('aria-pressed'), 'true', `${name} should activate`);
+    assert.equal(t.svg.style.pointerEvents, 'auto');
+    assert.equal(t.mapHandlers.dragPan.isEnabled(), false);
+
+    // Same button second click deactivates and restores normal game input
+    t.toolBtns[name].fire('click');
+    assertNoToolActive(t);
+    assert.equal(t.svg.style.pointerEvents, 'none');
+    assert.equal(t.mapHandlers.dragPan.isEnabled(), true);
+
+    gameClicks.length = 0;
+    gameKeys.length = 0;
+    t.dispatchThroughDom(t.canvas, 'click');
+    const keyEv = t.dispatchThroughDom(t.canvas, 'keydown', { key: 'z', ctrlKey: true });
+    assert.deepEqual(gameClicks, ['click']);
+    assert.equal(keyEv.defaultPrevented, false);
+    assert.deepEqual(gameKeys, ['z']);
+  }
+
+  // Direct switch between different tools without deactivating first
+  t.toolBtns['same-colour'].fire('click');
+  assert.match(t.fields['.status'].textContent, /つながった同色の線が対象/);
+  t.toolBtns['plan-convert'].fire('click');
+  assert.equal(t.toolBtns['same-colour'].getAttribute('aria-pressed'), 'false');
+  assert.equal(t.toolBtns['plan-convert'].getAttribute('aria-pressed'), 'true');
+  assert.equal(t.svg.style.pointerEvents, 'auto');
+  assert.equal(t.confirmations(), 1);
+});
+
+test('TW-000020: panel stays hidden on title/no-map/ui-hidden, auto-shows after >60s wait, and safely cancels transients while preserving committed strokes on hide', async () => {
+  // Case A: Initial title screen (choosing class) with map present -> hidden immediately, no polling, auto-shows when choosing removed
+  const tTitle = setup({ choosing: true });
+  assert.equal(tTitle.host.style.display, 'none');
+  assert.equal(tTitle.host.style.pointerEvents, 'none');
+  assert.equal(tTitle.activeIntervalCount(), 0);
+  tTitle.toolBtns.freehand.fire('click');
+  assertNoToolActive(tTitle);
+  assert.equal(tTitle.svg.style.pointerEvents, 'none');
+
+  tTitle.root.classList.remove('choosing');
+  tTitle.triggerRootMutation();
+  assert.equal(tTitle.host.style.display, '');
+  assert.equal(tTitle.host.style.pointerEvents, 'auto');
+
+  // Case B: Initial title screen + no map -> hidden with no polling; opens after >60s wait without fixed 60s timeout cutoff
+  const tWait = setup({ choosing: true, noMap: true, allowInterval: true });
+  assert.equal(tWait.host.style.display, 'none');
+  assert.equal(tWait.activeIntervalCount(), 0);
+  // Leave title screen before map is ready -> starts lightweight wait timer
+  tWait.root.classList.remove('choosing');
+  tWait.triggerRootMutation();
+  assert.equal(tWait.host.style.display, 'none');
+  assert.equal(tWait.activeIntervalCount(), 1);
+  // Exceed 60 seconds (65 ticks) before map appears -> must NOT give up
+  tWait.tickIntervals(65);
+  assert.equal(tWait.activeIntervalCount(), 1);
+  assert.equal(tWait.host.style.display, 'none');
+  // Map finally becomes available -> auto-attaches, displays panel, stops polling
+  tWait.window.tw.map = tWait.map;
+  tWait.tickIntervals(1);
+  assert.equal(tWait.host.style.display, '');
+  assert.equal(tWait.host.style.pointerEvents, 'auto');
+  assert.equal(tWait.activeIntervalCount(), 0);
+  assert.ok(tWait.getSvg());
+
+  // Case C: Active game -> draw committed stroke, start transient gesture/draft/preview -> return to title -> hides, releases input, cancels transients, preserves committed stroke
+  const t = setup({ allowInterval: true });
+  assert.equal(t.activeIntervalCount(), 0);
+  const twMock = attachMockTwPlanApi(t);
+  const gameClicks = [];
+  const gameKeys = [];
+  t.window.addEventListener('click', () => gameClicks.push('click'));
+  t.window.addEventListener('keydown', e => gameKeys.push(e.key));
+
+  // Commit 1 stroke
+  t.toolBtns.freehand.fire('click');
+  drawLine(t, 20, 40, 80, 40);
+  assert.equal(committedLines(t).length, 1);
+
+  // Start an uncommitted freehand drag, then return to title
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 20, clientY: 90 });
+  t.dispatchThroughDom(t.svg, 'pointermove', { clientX: 80, clientY: 90 });
+  t.root.classList.add('choosing');
+  t.triggerRootMutation();
+  assert.equal(t.host.style.display, 'none');
+  assert.equal(t.host.style.pointerEvents, 'none');
+  assertNoToolActive(t);
+  assert.equal(t.svg.style.pointerEvents, 'none');
+  assert.equal(t.mapHandlers.dragPan.isEnabled(), true);
+  assert.equal(committedLines(t).length, 1); // uncommitted drag cancelled, committed stroke preserved
+  t.dispatchThroughDom(t.canvas, 'click');
+  const keyOnTitle = t.dispatchThroughDom(t.canvas, 'keydown', { key: 'z', ctrlKey: true });
+  assert.deepEqual(gameClicks, ['click']);
+  assert.equal(keyOnTitle.defaultPrevented, false);
+  assert.deepEqual(gameKeys, ['z']);
+
+  // Return to game -> panel reappears with committed stroke intact
+  t.root.classList.remove('choosing');
+  t.triggerRootMutation();
+  assert.equal(t.host.style.display, '');
+  assert.equal(committedLines(t).length, 1);
+
+  // Start multi-point draft, then return to title -> draft cancelled
+  t.toolBtns.polyline.fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 20, clientY: 120 });
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 80, clientY: 120 });
+  assert.equal(t.fields['.multi-count'].textContent, '2 点');
+  t.root.classList.add('choosing');
+  t.triggerRootMutation();
+  assert.equal(t.fields['.multi-count'].textContent, '0 点');
+  assert.equal(committedLines(t).length, 1);
+
+  // Return to game, start plan preview, then hide via ui-hidden -> preview dropped, tool deactivated, input released
+  t.root.classList.remove('choosing');
+  t.triggerRootMutation();
+  t.toolBtns['plan-convert'].fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, false);
+  const dropsBefore = twMock.dropCount();
+  t.root.classList.add('ui-hidden');
+  t.triggerRootMutation();
+  assert.equal(t.host.style.display, 'none');
+  assertNoToolActive(t);
+  assert.equal(t.svg.style.pointerEvents, 'none');
+  assert.equal(t.mapHandlers.dragPan.isEnabled(), true);
+  assert.ok(twMock.dropCount() > dropsBefore);
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+  assert.equal(committedLines(t).length, 1);
+
+  // Un-hide ui-hidden -> panel reappears
+  t.root.classList.remove('ui-hidden');
+  t.triggerRootMutation();
+  assert.equal(t.host.style.display, '');
+
+  // Map becomes unavailable -> hides and releases input, then auto-reattaches when map returns
+  t.toolBtns.eraser.fire('click');
+  t.window.tw.map = null;
+  t.triggerRootMutation();
+  assert.equal(t.host.style.display, 'none');
+  assertNoToolActive(t);
+  assert.equal(t.mapHandlers.dragPan.isEnabled(), true);
+  assert.equal(t.activeIntervalCount(), 1);
+  t.window.tw.map = t.map;
+  t.tickIntervals(1);
+  assert.equal(t.host.style.display, '');
+  assert.equal(t.activeIntervalCount(), 0);
+  assert.equal(t.getSvg().children.filter(c => c.tagName === 'POLYLINE' && c.attrs['data-stroke-id']).length, 1);
 });

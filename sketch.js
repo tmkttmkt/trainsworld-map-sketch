@@ -327,6 +327,23 @@
     }
   }
 
+  function cancelActiveInteraction() {
+    if (interaction === 'none') return;
+    const pid = activePointerId;
+    releaseCaptureSafe(pid);
+    if (interaction === 'erasing' && pendingUndoBase) {
+      strokes = pendingUndoBase;
+    }
+    activeStroke = null;
+    pendingUndoBase = null;
+    eraseChanged = false;
+    eraserLastScreen = null;
+    eraserHoverScreen = null;
+    panLastScreen = null;
+    interaction = 'none';
+    activePointerId = null;
+  }
+
   function finishActiveInteraction(e) {
     const pid = e && e.pointerId !== undefined ? e.pointerId : activePointerId;
     if (interaction === 'drawing') {
@@ -621,7 +638,7 @@
       planState = 'idle';
       planAssembled = null;
       planSummaryText = '線をクリックしてプレビュー';
-      setStatus('計画線変換: 対象となる線をクリック。');
+      setStatus('計画にする: 対象となる線をクリック。');
       render();
       syncUi();
       return;
@@ -634,7 +651,7 @@
       planState = 'blocked_preview';
       planSummaryText = '経路が短すぎるため変換不可';
       planWarningText = '経路長が10m未満のため計画線へ変換できない。';
-      setStatus('計画線変換: 経路が短すぎるため停止。');
+      setStatus('計画にする: 経路が短すぎるため停止。');
       render();
       syncUi();
       return;
@@ -650,7 +667,7 @@
       }];
       planSummaryText = '閉ループのため変換停止';
       planWarningText = '始点と終点が10m未満の閉ループは非対応。一部を消しゴムで切ってから再実行する。';
-      setStatus('計画線変換: 閉ループのため停止。');
+      setStatus('計画にする: 閉ループのため停止。');
       render();
       syncUi();
       return;
@@ -660,8 +677,8 @@
     if (!tw) {
       planState = 'blocked_preview';
       planSummaryText = '変換APIが利用できない';
-      planWarningText = '計画線変換API（window.tw.client / 座標変換）が存在しないため変換できない。';
-      setStatus('計画線変換APIが利用できない。');
+      planWarningText = '計画にする用のAPI（window.tw.client / 座標変換）が存在しないため変換できない。';
+      setStatus('計画にする用のAPIが利用できない。');
       render();
       syncUi();
       return;
@@ -845,7 +862,7 @@
     planWarningText = chosenMarks.count > 0
       ? `注意: 平面交差が ${chosenMarks.count} 箇所含まれる（立体交差OFF）。`
       : '';
-    setStatus('プレビュー完了。「計画線を追加」で確定し、「通常操作」に戻って形状を調整できる。');
+    setStatus('プレビュー完了。「計画線を追加」で確定し、ツールを解除すると通常操作で形状を調整できる。');
     render();
     syncUi();
   }
@@ -929,7 +946,7 @@
       planFingerprint = null;
       planSummaryText = '計画線を追加した。次の線をクリックしてプレビュー可能。';
       planWarningText = '';
-      setStatus('計画線を追加した。「通常操作」に戻ってからゲームのCtrl+Zで元に戻せる。');
+      setStatus('計画線を追加した。ツールを解除するとゲームのCtrl+Zで元に戻せる。');
       render();
       syncUi();
       return true;
@@ -1002,7 +1019,7 @@
   }
 
   function shouldIntercept(e) {
-    if (!editing) return false;
+    if (!editing || !panel.isVisible()) return false;
     if (isInsideHost(e)) return false;
     if (interaction !== 'none') return true;
     return isInsideMap(e);
@@ -1089,9 +1106,9 @@
       const hit = geom.pickStrokeAtScreenPoint(strokes, map, scr);
       previewPathIds = hit ? geom.findConnectedSameColourPath(strokes, hit.id) : [];
       if (previewPathIds.length > 0) {
-        setStatus(`同色経路 ${previewPathIds.length} 本を選択中。「消去を適用」で確定。`);
+        setStatus(`まとめ消し: つながった同色の線 ${previewPathIds.length} 本を選択中。「消去を適用」で確定。`);
       } else {
-        setStatus('同色経路消し: 対象となる線をクリック。');
+        setStatus('まとめ消し: つながった同色の線が対象。対象となる線をクリック。');
       }
       render();
       syncUi();
@@ -1206,7 +1223,7 @@
   }
 
   function onWindowKeyDown(e) {
-    if (!editing) return;
+    if (!editing || !panel.isVisible()) return;
     // A closed shadow retargets input events to the host outside the root.
     // Keep native editing/default actions; the shadow bubble guard stops game keys.
     const inPanel = isInsideHost(e);
@@ -1227,11 +1244,9 @@
       consumeKey(e);
       if (planState === 'committing') return;
       if (interaction !== 'none') {
-        if (interaction === 'erasing' && pendingUndoBase) strokes = pendingUndoBase;
-        activeStroke = null;
-        pendingUndoBase = null;
-        eraseChanged = false;
-        handlePointerCancel();
+        cancelActiveInteraction();
+        render();
+        syncUi();
       } else if (multiPoints.length > 0) {
         cancelMultiPoint();
       } else if (previewPathIds.length > 0) {
@@ -1330,13 +1345,23 @@
     if (t === 'polyline') return 'クリックで折れ線を追加。確定またはダブルクリックで完了。';
     if (t === 'curve') return 'クリックで通過点を追加し平滑曲線を描画。確定で完了。';
     if (t === 'eraser') return '左ドラッグでなぞった部分を消去。右ドラッグで地図移動。';
-    if (t === 'same-colour') return '同色経路消し: 線をクリックしてプレビューし適用。';
-    if (t === 'plan-convert') return '計画線変換: 同色線をクリックしてプレビューを確認後、計画線を追加。';
+    if (t === 'same-colour') return 'まとめ消し: つながった同色の線が対象。線をクリックしてプレビューし適用。';
+    if (t === 'plan-convert') return '計画にする: つながった同色の線をクリックしてプレビューを確認後、計画線を追加。';
     return '編集中。';
   }
 
+  function onToolButtonClick(nextTool) {
+    if (!ready || !panel.isVisible() || planState === 'committing') return;
+    if (tool === nextTool) {
+      setTool('none');
+    } else {
+      setTool(nextTool);
+    }
+  }
+
   function setTool(nextTool) {
-    if (!ready || planState === 'committing' || !['none', 'freehand', 'polyline', 'curve', 'eraser', 'same-colour', 'plan-convert'].includes(nextTool)) return;
+    if (planState === 'committing' || !['none', 'freehand', 'polyline', 'curve', 'eraser', 'same-colour', 'plan-convert'].includes(nextTool)) return;
+    if (nextTool !== 'none' && (!ready || !panel.isVisible())) return;
     if (tool === nextTool) return;
     if (nextTool !== 'none' && !editing) {
       if (!window.trainsworld || typeof window.trainsworld.markModded !== 'function') {
@@ -1383,10 +1408,33 @@
     } else {
       unbindCaptureGuards();
       restoreMapHandlers();
-      setStatus('通常操作。ツールを選ぶとそのまま使える。');
+      setStatus('通常操作。ツールを選ぶと使え、同じツールをもう一度押すと解除。');
     }
     render();
     syncUi();
+  }
+
+  function deactivateForHidden() {
+    const hadTransient = interaction !== 'none' || multiPoints.length > 0 || !!multiHoverGeo ||
+      previewPathIds.length > 0 || planSelectedIds.length > 0 ||
+      (planState !== 'idle' && planState !== 'committing') || tool !== 'none' || editing;
+    cancelActiveInteraction();
+    cancelMultiPoint();
+    clearPathPreview();
+    if (planState !== 'committing') clearPlanPreview({ dropRemote: true });
+    eraserHoverScreen = null;
+    tool = 'none';
+    if (editing) {
+      setEditing(false);
+    } else {
+      unbindCaptureGuards();
+      restoreMapHandlers();
+      if (svg) svg.style.pointerEvents = 'none';
+    }
+    if (hadTransient) {
+      render();
+      syncUi();
+    }
   }
 
   function performUndo() {
@@ -1440,7 +1488,7 @@
   for (const btn of els.toolBtns) {
     btn.addEventListener('click', () => {
       const next = btn.getAttribute && btn.getAttribute('data-tool');
-      if (next) setTool(next);
+      if (next) onToolButtonClick(next);
     });
   }
 
@@ -1555,11 +1603,38 @@
     });
   }
 
-  function attach() {
+  function getValidMap() {
     const candidate = window.tw && window.tw.map;
     if (!candidate || typeof candidate.project !== 'function' || typeof candidate.unproject !== 'function') {
-      return false;
+      return null;
     }
+    if (typeof candidate.getCanvas !== 'function' || typeof candidate.getCanvasContainer !== 'function') {
+      return null;
+    }
+    const c = candidate.getCanvas();
+    const cc = candidate.getCanvasContainer();
+    if (!c || !cc || cc.isConnected === false) return null;
+    return candidate;
+  }
+
+  function detachMap() {
+    deactivateForHidden();
+    ready = false;
+    map = null;
+    canvas = null;
+    mapContainer = null;
+    if (svg) {
+      svg.style.pointerEvents = 'none';
+      if (typeof svg.remove === 'function') {
+        try { svg.remove(); } catch (_) {}
+      }
+      svg = null;
+    }
+    panel.setAvailable(false);
+  }
+
+  function attach(candidate = getValidMap()) {
+    if (!candidate) return false;
     map = candidate;
     canvas = map.getCanvas();
     const canvasContainer = map.getCanvasContainer();
@@ -1572,19 +1647,19 @@
 
     // Direct SVG fallback listeners (for synthetic/mock dispatch directly on svg without window capture)
     svg.addEventListener('pointerdown', e => {
-      if (!editing || markHandled(e)) return;
+      if (!editing || !panel.isVisible() || markHandled(e)) return;
       if (typeof e.preventDefault === 'function') e.preventDefault();
       if (typeof e.stopPropagation === 'function') e.stopPropagation();
       handlePointerDown(e);
     });
     svg.addEventListener('pointermove', e => {
-      if (!editing || markHandled(e)) return;
+      if (!editing || !panel.isVisible() || markHandled(e)) return;
       if (typeof e.preventDefault === 'function') e.preventDefault();
       if (typeof e.stopPropagation === 'function') e.stopPropagation();
       handlePointerMove(e);
     });
     svg.addEventListener('pointerup', e => {
-      if (!editing || markHandled(e)) return;
+      if (!editing || !panel.isVisible() || markHandled(e)) return;
       if (typeof e.preventDefault === 'function') e.preventDefault();
       if (typeof e.stopPropagation === 'function') e.stopPropagation();
       handlePointerUp(e);
@@ -1599,21 +1674,57 @@
     }
 
     ready = true;
-    setStatus('通常操作。ツールを選ぶとそのまま使える。');
+    setStatus('通常操作。ツールを選ぶと使え、同じツールをもう一度押すと解除。');
+    panel.setAvailable(true);
     panel.bindLayoutObservers(() => mapContainer);
+    render();
     syncUi();
     return true;
   }
 
-  if (!attach()) {
-    let tries = 0;
-    const timer = setInterval(() => {
-      if (attach()) {
-        clearInterval(timer);
-      } else if (++tries >= 60) {
-        clearInterval(timer);
-        setStatus('地図を取得できない。?debug=1 を確認し、ゲームを開いて再読込する。');
-      }
+  let waitTimer = null;
+  function stopWaitTimer() {
+    if (waitTimer !== null) {
+      clearInterval(waitTimer);
+      waitTimer = null;
+    }
+  }
+
+  function ensureWaitTimer() {
+    if (waitTimer !== null || ready) return;
+    waitTimer = setInterval(() => {
+      syncEnvironment();
     }, 1000);
   }
+
+  let syncingEnv = false;
+  function syncEnvironment() {
+    if (syncingEnv) return;
+    syncingEnv = true;
+    try {
+      const candidate = getValidMap();
+      if (ready && candidate !== map) {
+        detachMap();
+      }
+      if (!ready && candidate) {
+        attach(candidate);
+      }
+      panel.setAvailable(ready);
+      if (!panel.isVisible()) {
+        deactivateForHidden();
+      } else if (ready) {
+        syncUi();
+      }
+      if (!ready && !panel.isTitleScreen()) {
+        ensureWaitTimer();
+      } else {
+        stopWaitTimer();
+      }
+    } finally {
+      syncingEnv = false;
+    }
+  }
+
+  panel.bindEnvironmentObserver(syncEnvironment);
+  syncEnvironment();
 })();

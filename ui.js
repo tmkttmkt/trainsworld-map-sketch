@@ -269,7 +269,9 @@
   function createPanel(doc, win) {
     const host = doc.createElement('div');
     host.setAttribute('data-tw-map-sketch', 'panel');
-    host.style.cssText = 'position:fixed;right:12px;top:56px;z-index:2147483640;pointer-events:auto';
+    host.style.cssText = 'position:fixed;right:12px;top:56px;z-index:2147483640;pointer-events:none;display:none';
+    host.style.display = 'none';
+    host.style.pointerEvents = 'none';
     const shadow = host.attachShadow({ mode: 'closed' });
 
     const swatchHtml = PRESET_COLOURS.map(c =>
@@ -290,13 +292,12 @@
           <div class="section tools-section">
             <div class="label"><span>ツール</span></div>
             <div class="row tool-row">
-              <button type="button" class="tool-btn" data-tool="none" aria-pressed="true">通常操作</button>
               <button type="button" class="tool-btn" data-tool="freehand" aria-pressed="false">フリーハンド</button>
               <button type="button" class="tool-btn" data-tool="polyline" aria-pressed="false">折れ線</button>
               <button type="button" class="tool-btn" data-tool="curve" aria-pressed="false">曲線</button>
               <button type="button" class="tool-btn" data-tool="eraser" aria-pressed="false">消しゴム</button>
-              <button type="button" class="tool-btn" data-tool="same-colour" aria-pressed="false">同色経路消し</button>
-              <button type="button" class="tool-btn" data-tool="plan-convert" aria-pressed="false">計画線変換</button>
+              <button type="button" class="tool-btn" data-tool="same-colour" aria-pressed="false">まとめ消し</button>
+              <button type="button" class="tool-btn" data-tool="plan-convert" aria-pressed="false">計画にする</button>
             </div>
           </div>
         <div class="body">
@@ -322,14 +323,15 @@
             </div>
           </div>
           <div class="section path-section hidden">
-            <div class="label"><span>同色経路プレビュー</span><span class="path-count">0 本</span></div>
+            <div class="label"><span>まとめ消し</span><span class="path-count">0 本</span></div>
+            <p class="hint path-hint">つながった同色の線が対象</p>
             <div class="row">
               <button type="button" class="path-apply danger" disabled>消去を適用</button>
               <button type="button" class="path-cancel" disabled>解除</button>
             </div>
           </div>
           <div class="section plan-section hidden">
-            <div class="label"><span>計画線変換</span><span class="plan-count">0 本</span></div>
+            <div class="label"><span>計画にする</span><span class="plan-count">0 本</span></div>
             <div class="label"><span>交通種別</span></div>
             <select class="plan-kind">
               <option value="regular">通常鉄道</option>
@@ -438,6 +440,28 @@
     }
 
     let getMapContainer = () => null;
+    let panelAvailable = false;
+    let resizeBound = false;
+
+    function isTitleScreen() {
+      const root = doc.documentElement;
+      return !!(root && root.classList && root.classList.contains('choosing'));
+    }
+
+    function isUiHidden() {
+      const root = doc.documentElement;
+      return !!(root && root.classList && root.classList.contains('ui-hidden'));
+    }
+
+    function isVisible() {
+      return panelAvailable && !isTitleScreen() && !isUiHidden();
+    }
+
+    function setAvailable(next) {
+      panelAvailable = !!next;
+      syncVisibility();
+      if (isVisible()) reposition();
+    }
 
     function collectObstacles() {
       if (typeof doc.querySelectorAll !== 'function') return [];
@@ -461,9 +485,9 @@
     }
 
     function syncVisibility() {
-      const root = doc.documentElement;
-      const hidden = !!(root && root.classList && root.classList.contains('ui-hidden'));
-      host.style.display = hidden ? 'none' : '';
+      const visible = isVisible();
+      host.style.display = visible ? '' : 'none';
+      host.style.pointerEvents = visible ? 'auto' : 'none';
     }
 
     function reposition() {
@@ -484,17 +508,6 @@
       const anchor = computePanelPlacement(viewport, mapRect, obstacles, {
         width: widthRect.width || 268 * zoom, height: 40
       });
-      if (panelEl) {
-        let bottom = viewport.height - PANEL_MARGIN;
-        const right = viewport.width - PANEL_MARGIN;
-        for (const r of obstacles) {
-          if (r.left < right && r.right > anchor.left && r.top > anchor.top + 40) {
-            bottom = Math.min(bottom, r.top - OBSTACLE_GAP);
-          }
-        }
-        panelEl.style.maxHeight = `${Math.max(40, (bottom - anchor.top) / zoom)}px`;
-        panelEl.style.overflowY = 'auto';
-      }
       host.style.left = 'auto';
       host.style.top = `${anchor.top / zoom}px`;
       host.style.right = `${PANEL_MARGIN / zoom}px`;
@@ -502,10 +515,38 @@
 
     let resizeObserver = null;
     let mutationObserver = null;
+    let onEnvironmentChange = null;
+
+    function handleRootMutation() {
+      if (typeof onEnvironmentChange === 'function') {
+        onEnvironmentChange();
+      }
+      reposition();
+    }
+
+    function bindEnvironmentObserver(callback) {
+      onEnvironmentChange = typeof callback === 'function' ? callback : null;
+      if (!mutationObserver && typeof win.MutationObserver === 'function' && doc.documentElement) {
+        mutationObserver = new win.MutationObserver(handleRootMutation);
+        try {
+          mutationObserver.observe(doc.documentElement, {
+            attributes: true,
+            attributeFilter: ['data-theme', 'data-shade', 'class', 'style']
+          });
+        } catch (_) {}
+      }
+      syncVisibility();
+    }
+
     function bindLayoutObservers(containerGetter) {
       getMapContainer = containerGetter;
-      if (typeof win.addEventListener === 'function') {
+      if (!resizeBound && typeof win.addEventListener === 'function') {
         win.addEventListener('resize', reposition);
+        resizeBound = true;
+      }
+      if (resizeObserver && typeof resizeObserver.disconnect === 'function') {
+        try { resizeObserver.disconnect(); } catch (_) {}
+        resizeObserver = null;
       }
       if (typeof win.ResizeObserver === 'function') {
         resizeObserver = new win.ResizeObserver(reposition);
@@ -514,15 +555,7 @@
           try { resizeObserver.observe(mc); } catch (_) {}
         }
       }
-      if (typeof win.MutationObserver === 'function' && doc.documentElement) {
-        mutationObserver = new win.MutationObserver(reposition);
-        try {
-          mutationObserver.observe(doc.documentElement, {
-            attributes: true,
-            attributeFilter: ['data-theme', 'data-shade', 'class', 'style']
-          });
-        } catch (_) {}
-      }
+      bindEnvironmentObserver(onEnvironmentChange);
       reposition();
     }
 
@@ -648,7 +681,12 @@
       els,
       setCollapsed,
       isCollapsed: () => collapsed,
+      isTitleScreen,
+      isUiHidden,
+      isVisible,
+      setAvailable,
       reposition,
+      bindEnvironmentObserver,
       bindLayoutObservers,
       syncState
     };
