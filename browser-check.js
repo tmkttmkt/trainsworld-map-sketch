@@ -37,6 +37,13 @@ async (page) => {
   await page.locator('.plan-erase').check();
   await page.mouse.click(200,200); await frame();
   check(await page.locator('.plan-commit').isEnabled(), 'mock preview must be committable');
+  await page.evaluate(() => fixture.tick(99));
+  await page.locator('.plan-commit').click();
+  await page.evaluate(() => { fixture.tick(98); fixture.resolve({ ok:true }); }); await frame();
+  check(await lines() === 1, 'own edit success after a fresh save wrapper must honor erase-original');
+  await page.locator('.undo').click(); await frame();
+  check(await lines() === 2, 'Undo restores erased original');
+  await page.mouse.click(200,200); await frame();
   await page.locator('.plan-commit').click();
   await page.evaluate(() => fixture.expire()); await frame();
   check(await lines() === 2, 'timeout preserves original despite erase option');
@@ -49,7 +56,8 @@ async (page) => {
   await page.evaluate(() => fixture.resolve({ ok:true })); await frame();
   check(await lines() === 2, 'late success cannot erase original');
   check(await page.locator('.plan-warning').textContent() === before, 'late success cannot overwrite current selection');
-  const result = await page.evaluate(() => ({ edits:fixture.edits, drops:fixture.drops, mapEnabled:tw.map.dragPan.enabled }));
-  check(result.edits === 1, 'only one edit submission');
+  const result = await page.evaluate(() => ({ edits:fixture.edits, drops:fixture.drops, mapEnabled:tw.map.dragPan.enabled, editGame:fixture.editGame }));
+  check(result.editGame === 1, 'normal edit is stamped with the observed load generation');
+  check(result.edits === 2, 'one normal edit and one unresolved edit, with no duplicates');
   return { polylineEnter:true, freehand:true, collapse:{ expanded, collapsed }, staticResult, deadlineRestoredInput:true, lateSuccessPreserved:true, result };
 }

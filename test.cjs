@@ -1621,8 +1621,10 @@ function attachMockTwPlanApi(t, opts = {}) {
     save: { stations: [{ id: 'st1' }], lines: [{ id: 'l1' }] }
   };
   let frameNo = 100;
+  let money = { game: 1, cash: 100 };
   const previewCalls = [];
   const editCalls = [];
+  const editContexts = [];
   let dropCount = 0;
 
   function lngLatToPack(lng, lat) {
@@ -1669,6 +1671,7 @@ function attachMockTwPlanApi(t, opts = {}) {
   t.window.tw.anchor = () => ({ ...anchorState });
   t.window.tw.frame = () => frameNo;
   t.window.tw.world = { peek: () => worldState };
+  t.window.tw.moneyState = { peek: () => money };
   t.window.tw.client = {
     preview(ask, cb) {
       previewCalls.push({ ask, cb });
@@ -1680,9 +1683,10 @@ function attachMockTwPlanApi(t, opts = {}) {
     dropPreview() {
       dropCount += 1;
     },
-    edit(payload) {
+    edit(payload, early, game) {
       editCalls.push(payload);
-      if (opts.onEdit) return opts.onEdit(payload, editCalls);
+      editContexts.push({ early, game, arity:arguments.length });
+      if (opts.onEdit) return opts.onEdit(payload, editCalls, { early, game });
       return { ok: true };
     }
   };
@@ -1690,8 +1694,10 @@ function attachMockTwPlanApi(t, opts = {}) {
   return {
     previewCalls,
     editCalls,
+    editContexts,
     dropCount: () => dropCount,
     worldState,
+    setMoney(next) { money = { ...money, ...next }; },
     setAnchor(next) { anchorState = { ...anchorState, ...next }; },
     setFrame(f) { frameNo = f; },
     packToLocal,
@@ -3080,13 +3086,16 @@ test('TW-000022: late outcomes never erase originals or disturb a new client pre
 });
 
 test('TW-000022: game/frame/client switch before deadline detaches edit and preserves new drawings on late success', async () => {
-  for (const change of ['client', 'frame', 'map', 'save', 'hidden']) {
+  for (const change of ['client', 'frame', 'map', 'game', 'hidden']) {
     const t = setup();
     const pending = await pendingPlanCommit(t, { erase: true });
     if (change === 'client') attachMockTwPlanApi(t);
     if (change === 'frame') pending.api.setFrame(101);
     if (change === 'map') t.window.tw.map = { ...t.map };
-    if (change === 'save') pending.api.worldState.save = { stations:[], lines:[] };
+    if (change === 'game') {
+      pending.api.worldState.save = { ...pending.api.worldState.save };
+      pending.api.setMoney({ game: 2 }); // Same network, client, store and frame; a new load generation.
+    }
     if (change === 'hidden') t.root.classList.add('ui-hidden');
     t.triggerRootMutation(); await flushMicrotasks();
     if (change === 'hidden') { t.root.classList.remove('ui-hidden'); t.triggerRootMutation(); }
@@ -3216,4 +3225,157 @@ test('TW-000022: transport throw, rejection and empty response reserve edits acr
     assert.equal(api.previewCalls.length,1);
     assert.equal(committedLines(t).length,1);
   }
+});
+function answerMockRoute({ ask, cb, helpers }) {
+  const points = [ask.from, ...ask.pis, ask.to].flatMap(p => {
+    const [x,y] = helpers.packToLocal(p.x,p.y,helpers.anchorState);
+    return [x,y,0];
+  });
+  cb({ ok:true, cost:0, lengthM:100, issues:[], pts:new Float64Array(points), marks:[] });
+}
+
+function cashTick(api, cash) {
+  // clockClient.toWorld creates a new save wrapper for each taken state.
+  api.worldState.save = { ...api.worldState.save, cash };
+  api.setMoney({ cash });
+}
+
+test('TW-000022 review: ordinary cash/state ticks preserve pending and ready previews; own edit state preserves normal success and optional erase', async () => {
+  for (const erase of [false,true]) {
+    const t = setup();
+    let preview, resolveEdit;
+    const api = attachMockTwPlanApi(t, {
+      onPreview(ask,cb,helpers) { preview = { ask,cb,helpers }; },
+      onEdit() { return new Promise(resolve => { resolveEdit=resolve; }); }
+    });
+    t.toolBtns.freehand.fire('click'); drawLine(t,20,40,80,40);
+    t.toolBtns['plan-convert'].fire('click');
+    if (erase) { t.fields['.plan-erase'].checked=true; t.fields['.plan-erase'].fire('change'); }
+    t.dispatchThroughDom(t.svg,'pointerdown',{clientX:50,clientY:40});
+    await flushMicrotasks();
+    const originalSave = api.worldState.save;
+    const version = api.worldState.version;
+    cashTick(api,99);
+    assert.notEqual(api.worldState.save,originalSave);
+    assert.equal(api.worldState.version,version);
+    answerMockRoute(preview); await flushMicrotasks();
+    assert.equal(t.fields['.plan-commit'].disabled,false,'cash tick during preview keeps candidate valid');
+    const readyLine = t.svg.children.find(n => n.attrs['data-role']==='plan-preview');
+    cashTick(api,98); t.triggerRootMutation();
+    assert.equal(t.fields['.plan-commit'].disabled,false);
+    assert.equal(t.svg.children.find(n => n.attrs['data-role']==='plan-preview'),readyLine);
+    t.fields['.plan-commit'].fire('click');
+    assert.equal(api.editCalls.length,1,'completed preview survives another cash tick at confirmation');
+    assert.deepEqual(api.editContexts[0],{ early:false,game:1,arity:3 });
+    // An edit normally changes network state as well as rebuilding its save wrapper.
+    api.worldState.version++;
+    api.worldState.edges = [...api.worldState.edges,{id:'own-new-edge'}];
+    cashTick(api,97); t.triggerRootMutation();
+    resolveEdit({ok:true}); await flushMicrotasks();
+    assert.match(t.fields['.plan-summary'].textContent,/計画線を追加した/);
+    assert.equal(t.fields['.plan-warning'].textContent,'');
+    assert.equal(committedLines(t).length,erase ? 0 : 1);
+    if (erase) { t.fields['.undo'].fire('click'); assert.equal(committedLines(t).length,1); }
+  }
+});
+
+test('TW-000022 review: same-content game loads invalidate pending or ready previews with client, world and frame retained', async () => {
+  for (const phase of ['pending','ready']) {
+    const t=setup(); let preview;
+    const api=attachMockTwPlanApi(t,{onPreview(ask,cb,helpers) { preview={ask,cb,helpers}; }});
+    t.toolBtns.freehand.fire('click'); drawLine(t,20,40,80,40);
+    t.toolBtns['plan-convert'].fire('click');
+    t.dispatchThroughDom(t.svg,'pointerdown',{clientX:50,clientY:40}); await flushMicrotasks();
+    if (phase==='ready') { answerMockRoute(preview); await flushMicrotasks(); assert.equal(t.fields['.plan-commit'].disabled,false); }
+    const worldBefore=JSON.stringify(api.worldState);
+    api.worldState.save={...api.worldState.save};
+    api.setMoney({game:2});
+    assert.equal(JSON.stringify(api.worldState),worldBefore,'a load can have identical network contents and version');
+    if (phase==='pending') { answerMockRoute(preview); await flushMicrotasks(); }
+    t.fields['.plan-commit'].fire('click'); await flushMicrotasks();
+    assert.equal(api.editCalls.length,0);
+    assert.match(t.fields['.plan-warning'].textContent,/再プレビュー/);
+    assert.equal(committedLines(t).length,1);
+  }
+});
+
+test('TW-000022 review: late outcomes after same-client game load protect newly drawn originals and retain unknown reservations', async () => {
+  for (const outcome of ['success','failure','rejection','ambiguous']) {
+    const t=setup(); const pending=await pendingPlanCommit(t,{erase:true});
+    t.fireAllTimeouts(); await flushMicrotasks();
+    cashTick(pending.api,90); pending.api.setMoney({game:2}); t.triggerRootMutation();
+    t.toolBtns.freehand.fire('click'); drawLine(t,20,80,80,80);
+    const before=committedLines(t);
+    if (outcome==='rejection') pending.rejectEdit(new Error('lost'));
+    else pending.resolveEdit(outcome==='success' ? {ok:true} : outcome==='failure' ? {ok:false} : undefined);
+    await flushMicrotasks();
+    assert.deepEqual(committedLines(t),before);
+    assert.equal(pending.api.editCalls.length,1);
+    t.toolBtns['plan-convert'].fire('click');
+    t.dispatchThroughDom(t.svg,'pointerdown',{clientX:50,clientY:40}); await flushMicrotasks();
+    assert.equal(t.fields['.plan-commit'].disabled,outcome!=='failure');
+    assert.equal(pending.api.editCalls.length,1,'no outcome triggers an automatic resend');
+  }
+});
+
+test('TW-000022 review: optional load count is a value snapshot, with a tick-safe fallback when debug moneyState is unavailable', () => {
+  const {createConnection}=require('./connection.js');
+  const t=setup(); const api=attachMockTwPlanApi(t);
+  const connection=createConnection(t.window,planMod,()=>0);
+  const known=connection.context();
+  cashTick(api,12);
+  assert.equal(connection.isCurrent(known),true);
+  // Even a mutable money snapshot must not mutate the captured load count.
+  t.window.tw.moneyState.peek().game++;
+  assert.equal(connection.isCurrent(known),false);
+  for (const moneyState of [undefined,{peek:()=>null},{peek:()=>{throw new Error('unavailable');}}]) {
+    t.window.tw.moneyState=moneyState;
+    const fallback=connection.context();
+    cashTick(api,11);
+    assert.equal(connection.isCurrent(fallback),true,'missing metadata must not compare ephemeral save references');
+    t.window.tw.client={...t.window.tw.client};
+    assert.equal(connection.isCurrent(fallback),false,'connection exchange remains detectable without metadata');
+  }
+  t.window.tw.moneyState={peek:()=>({game:0,cash:10})};
+  const zero=connection.context();
+  assert.equal(zero.game,0);
+  t.window.tw.moneyState={peek:()=>({game:1,cash:10})};
+  assert.equal(connection.isCurrent(zero),false);
+});
+test('TW-000022 review: missing debug moneyState permits ordinary tick/preview but never releases an unresolved edit reservation', async () => {
+  const t=setup();
+  const api=attachMockTwPlanApi(t,{onEdit:()=>new Promise(()=>{})});
+  delete t.window.tw.moneyState;
+  t.toolBtns.freehand.fire('click'); drawLine(t,20,40,80,40);
+  t.toolBtns['plan-convert'].fire('click');
+  t.dispatchThroughDom(t.svg,'pointerdown',{clientX:50,clientY:40}); await flushMicrotasks();
+  cashTick(api,99);
+  t.fields['.plan-commit'].fire('click');
+  assert.equal(api.editCalls.length,1,'missing load count must not block ordinary playback on every state');
+  assert.deepEqual(api.editContexts[0],{ early:undefined,game:undefined,arity:1 });
+  t.fireAllTimeouts(); await flushMicrotasks();
+  t.toolBtns.freehand.fire('click'); drawLine(t,20,80,80,80);
+  assert.equal(committedLines(t).length,2);
+  t.toolBtns['plan-convert'].fire('click');
+  t.dispatchThroughDom(t.svg,'pointerdown',{clientX:50,clientY:40}); await flushMicrotasks();
+  t.fields['.plan-commit'].fire('click');
+  assert.equal(api.editCalls.length,1);
+  assert.equal(t.fields['.plan-commit'].disabled,true);
+});
+test('TW-000022 review: worker load advancing before money publication receives the observed generation and rejects the stale route once', async () => {
+  const t=setup();
+  // clockClient can have received loaded(game=2) before its state publishes moneyState.game=2.
+  const workerGame=2;
+  const api=attachMockTwPlanApi(t,{onEdit(_payload,_calls,context) {
+    return {ok:context.game===workerGame}; // clock.worker.ts's normal edit generation gate.
+  }});
+  t.toolBtns.freehand.fire('click'); drawLine(t,20,40,80,40);
+  t.toolBtns['plan-convert'].fire('click');
+  t.fields['.plan-erase'].checked=true; t.fields['.plan-erase'].fire('change');
+  t.dispatchThroughDom(t.svg,'pointerdown',{clientX:50,clientY:40}); await flushMicrotasks();
+  t.fields['.plan-commit'].fire('click'); await flushMicrotasks();
+  assert.deepEqual(api.editContexts,[{early:false,game:1,arity:3}]);
+  assert.equal(api.editCalls.length,1);
+  assert.match(t.fields['.plan-warning'].textContent,/明示的に拒否/);
+  assert.equal(committedLines(t).length,1);
 });

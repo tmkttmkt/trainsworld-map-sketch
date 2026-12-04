@@ -6,21 +6,24 @@
     const { setTimeout, clearTimeout } = timers;
     let planPreviewClient = null, activePlanReq = null, planPreviewReqSeq = 0;
     const edits = new Set();
-    // No stable game id is exposed. A replaced save/frame/store is conservatively a new context.
+    // moneyState.game is the worker load count (protocol.ts / clockMain.restart), not a save wrapper identity.
     function context(tw = host.tw) {
       if (!tw) return null;
-      let frame, save;
+      let frame, game = null;
       try {
         const value = typeof tw.frame === 'function' ? tw.frame() : null;
         frame = JSON.stringify(value && typeof value === 'object' ? [value.kind, value.lon, value.lat] : value);
       } catch (_) { frame = null; }
-      try { save = tw.world && typeof tw.world.peek === 'function' ? tw.world.peek()?.save : null; } catch (_) { save = null; }
-      return { tw, client: tw.client, map: tw.map, world: tw.world, save, frame };
+      try {
+        const value = tw.moneyState && typeof tw.moneyState.peek === 'function' ? tw.moneyState.peek()?.game : null;
+        if (Number.isSafeInteger(value) && value >= 0) game = value;
+      } catch (_) {} // Older debug surfaces may not expose a readable load count.
+      return { tw, client: tw.client, map: tw.map, world: tw.world, game, frame };
     }
     function isCurrent(c) {
       const now = context();
       return !!now && !!c && now.tw === c.tw && now.client === c.client &&
-        now.map === c.map && now.world === c.world && now.save === c.save && now.frame === c.frame;
+        now.map === c.map && now.world === c.world && now.game === c.game && now.frame === c.frame;
     }
     function editBlock(tw, ids) {
       return [...edits].find(r => {
@@ -57,7 +60,13 @@
       }
       dropRemotePreview();
       try {
-        Promise.resolve(tw.client.edit({ op: 'route', ...ask })).then(v => settle(v), e => settle(null, e));
+        const payload = { op: 'route', ...ask };
+        // Bind to the observed load, including the loaded -> moneyState publication gap.
+        // ClockClient.edit's normal (non-early) path rejects a mismatched worker load count.
+        const answer = record.context.game === null
+          ? tw.client.edit(payload)
+          : tw.client.edit(payload, false, record.context.game);
+        Promise.resolve(answer).then(v => settle(v), e => settle(null, e));
       }
       catch (error) { settle(null, error); }
       return record;
