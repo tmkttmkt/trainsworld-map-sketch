@@ -65,9 +65,15 @@ function setup(opts = {}) {
     }
     append(...nodes) {
       for (const n of nodes) {
+        if (n.parentNode) n.remove();
         n.parentNode = this;
         this.children.push(n);
       }
+    }
+    insertBefore(node, before) {
+      if (node.parentNode) node.remove();
+      node.parentNode = this;
+      this.children.splice(this.children.indexOf(before), 0, node);
     }
     replaceChildren(...nodes) {
       this.children = [];
@@ -286,7 +292,11 @@ function setup(opts = {}) {
     innerHeight: 720,
     MutationObserver: MockMutationObserver,
     ResizeObserver: MockResizeObserver,
-    requestAnimationFrame: cb => animationFrames.push(cb),
+    requestAnimationFrame: cb => {
+      // Most input regressions run a display frame immediately; batching tests opt into manual frames.
+      if (cb.name === 'drawFrame' && !opts.manualFrames) cb();
+      else animationFrames.push(cb);
+    },
     getComputedStyle: node => ({ zoom: String(opts.zoom || 1), display: 'block', visibility: 'visible', opacity: '1', ...node.style }),
     tw: { ...(opts.noMap ? {} : { map }), ...(opts.client ? { client: opts.client } : {}) },
     trainsworld: api ? { markModded: () => { marks += 1; } } : {},
@@ -372,6 +382,8 @@ function setup(opts = {}) {
   vm.runInContext(geomSource, ctx);
   vm.runInContext(planSource, ctx);
   vm.runInContext(uiSource, ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'renderer.js'), 'utf8'), ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'connection.js'), 'utf8'), ctx);
   vm.runInContext(sketchSource, ctx);
 
   const host = root.children.find(c => c.getAttribute('data-tw-map-sketch') === 'panel');
@@ -518,6 +530,7 @@ function setup(opts = {}) {
       timers.clear();
       for (const [, t] of list) t.fn();
     },
+    pendingTimeoutDelays: () => Array.from(timers.values(), timer => timer.ms),
     pendingTimeoutCount: () => timers.size
   };
 }
@@ -2941,22 +2954,22 @@ test('TW-000020 regression: map detach/reattach binds move/resize once, with off
       off(ev, fn) { replacementListeners[ev] = (replacementListeners[ev] || []).filter(l => l !== fn); }
     };
     let renders = 0;
+    t.toolBtns.freehand.fire('click');
+    drawLine(t, 20, 40, 80, 40);
+    t.toolBtns.freehand.fire('click');
+    const project = t.map.project;
+    t.map.project = (...args) => { renders++; return project(...args); };
+    replacement.project = t.map.project;
     let placements = 0;
     const getRect = t.host.getBoundingClientRect.bind(t.host);
     t.host.getBoundingClientRect = () => { placements++; return getRect(); };
-    function countRenders() {
-      const svg = t.getSvg();
-      const replace = svg.replaceChildren.bind(svg);
-      svg.replaceChildren = (...nodes) => { renders++; replace(...nodes); };
-    }
     function expectEvent(fire, ev, expected) {
       renders = 0;
       placements = 0;
       fire(ev);
-      assert.equal(renders, expected, `${ev} render count (noMapOff=${noMapOff})`);
+      assert.equal(renders, expected * 2, `${ev} projection count (noMapOff=${noMapOff})`);
       assert.equal(placements, ev === 'resize' ? expected : 0, `${ev} placement count`);
     }
-    countRenders();
     for (let i = 0; i < 3; i++) {
       for (const ev of ['move', 'resize']) {
         assert.equal(t.mapEventListenerCount(ev), 1);
@@ -2970,22 +2983,237 @@ test('TW-000020 regression: map detach/reattach binds move/resize once, with off
       }
       t.window.tw.map = t.map;
       t.tickIntervals();
-      countRenders();
     }
     t.window.tw.map = replacement;
     t.triggerRootMutation();
-    countRenders();
     for (const ev of ['move', 'resize']) {
       expectEvent(t.fireMapEvent, ev, 0);
       expectEvent(name => replacementListeners[name].forEach(fn => fn()), ev, 1);
     }
     t.window.tw.map = t.map;
     t.triggerRootMutation();
-    countRenders();
     for (const ev of ['move', 'resize']) {
       assert.equal(t.mapEventListenerCount(ev), 1);
       expectEvent(t.fireMapEvent, ev, 1);
       expectEvent(name => replacementListeners[name].forEach(fn => fn()), ev, 0);
     }
+  }
+});
+async function pendingPlanCommit(t, options = {}) {
+  let resolveEdit, rejectEdit;
+  const api = attachMockTwPlanApi(t, {
+    onEdit: () => new Promise((resolve, reject) => { resolveEdit = resolve; rejectEdit = reject; })
+  });
+  t.toolBtns.freehand.fire('click');
+  drawLine(t, 20, 40, 80, 40);
+  t.toolBtns['plan-convert'].fire('click');
+  if (options.erase) { t.fields['.plan-erase'].checked = true; t.fields['.plan-erase'].fire('change'); }
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, false);
+  t.fields['.plan-commit'].fire('click');
+  assert.equal(api.editCalls.length, 1);
+  return { api, resolveEdit, rejectEdit };
+}
+
+test('TW-000022: edit deadline restores Escape, tools, Undo and game input without permitting re-preview/resubmission', async () => {
+  const t = setup();
+  const pending = await pendingPlanCommit(t, { erase: true });
+  assert.deepEqual(t.pendingTimeoutDelays(), [8000]);
+  t.fireAllTimeouts();
+  await flushMicrotasks();
+  assert.equal(committedLines(t).length, 1, 'deadline is not evidence of successful edit');
+  assert.match(t.fields['.plan-warning'].textContent, /結果.*不明/);
+  t.fields['.plan-repreview'].fire('click');
+  t.fields['.plan-commit'].fire('click');
+  await flushMicrotasks();
+  assert.equal(pending.api.editCalls.length, 1);
+  t.dispatchThroughDom(t.svg, 'keydown', { key: 'Escape' });
+  t.dispatchThroughDom(t.svg, 'keydown', { key: 'Escape' });
+  assertNoToolActive(t);
+  assert.equal(t.mapHandlers.dragPan.isEnabled(), true);
+  const ev = t.dispatchThroughDom(t.canvas, 'pointerdown');
+  assert.equal(ev.stopped, false, 'ordinary game input is released');
+  t.toolBtns.freehand.fire('click');
+  drawLine(t, 20, 80, 80, 80);
+  assert.equal(committedLines(t).length, 2);
+  t.fields['.undo'].fire('click');
+  assert.equal(committedLines(t).length, 1);
+  t.toolBtns['plan-convert'].fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+  await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+  assert.equal(pending.api.previewCalls.length, 1, 'unresolved edit survives clearing selection and tool changes');
+  assert.equal(pending.api.editCalls.length, 1);
+});
+
+test('TW-000022: late outcomes never erase originals or disturb a new client preview', async () => {
+  for (const outcome of ['success', 'failure', 'rejection', 'ambiguous']) {
+    const t = setup();
+    const pending = await pendingPlanCommit(t, { erase: true });
+    const oldClient = t.window.tw.client;
+    t.fireAllTimeouts(); await flushMicrotasks();
+    t.toolBtns.freehand.fire('click');
+    drawLine(t, 20, 80, 80, 80);
+    const next = attachMockTwPlanApi(t);
+    t.toolBtns['plan-convert'].fire('click');
+    t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 80 });
+    await flushMicrotasks();
+    const preview = t.svg.children.find(n => n.attrs['data-role'] === 'plan-preview');
+    const summary = t.fields['.plan-summary'].textContent;
+    const drops = next.dropCount();
+    if (outcome === 'rejection') pending.rejectEdit(new Error('connection lost'));
+    else pending.resolveEdit(outcome === 'success' ? { ok: true } : outcome === 'failure' ? { ok: false } : undefined);
+    await flushMicrotasks();
+    assert.equal(committedLines(t).length, 2);
+    assert.equal(t.svg.children.find(n => n.attrs['data-role'] === 'plan-preview'), preview);
+    assert.equal(t.fields['.plan-summary'].textContent, summary);
+    assert.equal(t.fields['.plan-commit'].disabled, false);
+    assert.equal(next.dropCount(), drops);
+    t.fields['.plan-cancel'].fire('click');
+    t.window.tw.client = oldClient;
+    t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 });
+    await flushMicrotasks();
+    assert.equal(t.fields['.plan-commit'].disabled, outcome !== 'failure', 'only explicit failure permits retry of the source');
+    assert.equal(pending.api.editCalls.length, 1);
+  }
+});
+
+test('TW-000022: game/frame/client switch before deadline detaches edit and preserves new drawings on late success', async () => {
+  for (const change of ['client', 'frame', 'map', 'save', 'hidden']) {
+    const t = setup();
+    const pending = await pendingPlanCommit(t, { erase: true });
+    if (change === 'client') attachMockTwPlanApi(t);
+    if (change === 'frame') pending.api.setFrame(101);
+    if (change === 'map') t.window.tw.map = { ...t.map };
+    if (change === 'save') pending.api.worldState.save = { stations:[], lines:[] };
+    if (change === 'hidden') t.root.classList.add('ui-hidden');
+    t.triggerRootMutation(); await flushMicrotasks();
+    if (change === 'hidden') { t.root.classList.remove('ui-hidden'); t.triggerRootMutation(); }
+    t.toolBtns.freehand.fire('click');
+    const svg = t.getSvg();
+    t.dispatchThroughDom(svg, 'pointerdown', { clientX: 20, clientY: 80 });
+    t.dispatchThroughDom(svg, 'pointermove', { clientX: 80, clientY: 80 });
+    t.dispatchThroughDom(svg, 'pointerup', { clientX: 80, clientY: 80 });
+    const linesBefore = svg.children.filter(n => n.attrs['data-stroke-id'] && !n.attrs['data-role']);
+    assert.equal(linesBefore.length, 2);
+    pending.resolveEdit({ ok: true }); await flushMicrotasks();
+    assert.deepEqual(svg.children.filter(n => n.attrs['data-stroke-id'] && !n.attrs['data-role']), linesBefore);
+    assert.equal(pending.api.editCalls.length, 1);
+  }
+});
+
+test('TW-000022: client replacement with identical fingerprint requires fresh preview before edit', async () => {
+  const t = setup();
+  attachMockTwPlanApi(t);
+  t.toolBtns.freehand.fire('click'); drawLine(t, 20, 40, 80, 40);
+  t.toolBtns['plan-convert'].fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 50, clientY: 40 }); await flushMicrotasks();
+  const next = attachMockTwPlanApi(t);
+  t.fields['.plan-commit'].fire('click'); await flushMicrotasks();
+  assert.equal(next.editCalls.length, 0);
+  assert.match(t.fields['.plan-warning'].textContent, /再プレビュー/);
+});
+
+test('TW-000022: frozen erase input is unchanged, unchanged strokes share identity and cut metadata survives snapshots', () => {
+  function freeze(value) {
+    if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); }
+    return value;
+  }
+  const t = setup();
+  const gen = geom.createIdGenerator();
+  const strokes = [
+    geom.createStroke(gen, { colour: '#112233', widthPx: 4, geometry: [[0, 0], [100, 0]] }),
+    geom.createStroke(gen, { colour: '#112233', widthPx: 4, geometry: [[0, 100], [100, 100]] })
+  ];
+  const before = JSON.stringify(strokes); freeze(strokes);
+  const erased = geom.eraseStrokesWithCapsule(strokes, t.map, [50, 0], [50, 0], 8, gen);
+  assert.equal(JSON.stringify(strokes), before);
+  assert.equal(erased.strokes.at(-1), strokes[1]);
+  assert.equal(erased.strokes.length, 3);
+  assert.ok(erased.strokes[0].endpointBlocks.end.length);
+  const snapshot = erased.strokes.slice(); freeze(erased.strokes);
+  geom.eraseStrokesWithCapsule(erased.strokes, t.map, [20, 0], [20, 0], 5, gen);
+  assert.deepEqual(snapshot, erased.strokes);
+});
+
+test('TW-000022: 120 x 100-point strokes retain SVG nodes, coalesce 100 input events and reproject once per view frame', () => {
+  const t = setup({ manualFrames: true });
+  t.toolBtns.freehand.fire('click');
+  for (let line = 0; line < 120; line++) {
+    t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 20, clientY: 40 + line * 3 });
+    for (let point = 1; point < 100; point++) t.dispatchThroughDom(t.svg, 'pointermove', { clientX: 20 + point, clientY: 40 + line * 3 });
+    t.dispatchThroughDom(t.svg, 'pointerup');
+  }
+  t.flushLayout();
+  const nodes = committedLines(t);
+  assert.equal(nodes.length, 120);
+  let projected = 0, created = 0;
+  const project = t.map.project;
+  t.map.project = p => { projected++; return project(p); };
+  const create = t.document.createElementNS;
+  t.document.createElementNS = (...args) => { created++; return create(...args); };
+  t.toolBtns.eraser.fire('click');
+  for (let i = 0; i < 100; i++) t.dispatchThroughDom(t.svg, 'pointermove', { clientX: 200 + i, clientY: 200 });
+  assert.equal(projected, 0); assert.equal(created, 0);
+  t.flushLayout();
+  assert.equal(projected, 0, 'static points need no projection for cursor movement');
+  assert.equal(created, 1, '100 movements create one current cursor ring');
+  assert.deepEqual(committedLines(t), nodes);
+  projected = 0; created = 0;
+  t.setOffset(25, 10);
+  for (let i = 0; i < 40; i++) { t.fireMapEvent('move'); t.fireMapEvent('resize'); }
+  assert.equal(projected, 0);
+  t.flushLayout();
+  assert.equal(projected, 12000, '80 view events produce one projection pass');
+  assert.equal(created, 1, 'only the transient cursor is recreated');
+  assert.deepEqual(committedLines(t), nodes);
+  assert.equal(nodes[0].attrs.points.split(' ')[0], '35,30');
+  t.toolBtns.freehand.fire('click'); t.flushLayout();
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX: 200, clientY: 500 });
+  projected = 0; created = 0;
+  for (let i = 0; i < 100; i++) t.dispatchThroughDom(t.svg, 'pointermove', { clientX: 200 + i, clientY: 500 });
+  t.flushLayout();
+  assert.equal(projected, 101, 'only the current stroke is projected once');
+  assert.equal(created, 1);
+  t.dispatchThroughDom(t.svg, 'pointerup'); t.flushLayout();
+  t.fields['.undo'].fire('click'); t.flushLayout();
+  assert.deepEqual(committedLines(t), nodes, 'Undo preserves survivor nodes and order');
+});
+test('TW-000022: unknown source reservation survives client replacement and partial erasure; late success still forbids duplicate source', async () => {
+  const t = setup();
+  const pending = await pendingPlanCommit(t);
+  t.fireAllTimeouts(); await flushMicrotasks();
+  const next = attachMockTwPlanApi(t);
+  t.fields['.plan-repreview'].fire('click'); await flushMicrotasks();
+  assert.equal(next.previewCalls.length, 0, 'replacing client cannot bypass source reservation');
+  pending.resolveEdit({ ok:true }); await flushMicrotasks();
+  t.toolBtns.eraser.fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX:50, clientY:40 });
+  t.dispatchThroughDom(t.svg, 'pointerup', { clientX:50, clientY:40 });
+  assert.equal(committedLines(t).length, 2);
+  t.toolBtns['plan-convert'].fire('click');
+  t.dispatchThroughDom(t.svg, 'pointerdown', { clientX:25, clientY:40 }); await flushMicrotasks();
+  assert.equal(t.fields['.plan-commit'].disabled, true);
+  assert.match(t.fields['.plan-warning'].textContent, /重複/);
+  assert.equal(next.previewCalls.length, 0, 'fragments retain original source identity');
+});
+
+test('TW-000022: transport throw, rejection and empty response reserve edits across tool/config changes', async () => {
+  for (const onEdit of [() => { throw new Error('lost'); }, () => Promise.reject(new Error('lost')), () => undefined]) {
+    const t = setup();
+    const api = attachMockTwPlanApi(t, { onEdit });
+    t.toolBtns.freehand.fire('click'); drawLine(t,20,40,80,40);
+    t.toolBtns['plan-convert'].fire('click');
+    t.dispatchThroughDom(t.svg,'pointerdown',{clientX:50,clientY:40}); await flushMicrotasks();
+    t.fields['.plan-commit'].fire('click'); await flushMicrotasks();
+    t.toolBtns.polyline.fire('click');
+    t.toolBtns['plan-convert'].fire('click');
+    t.fields['.plan-design'].value='100'; t.fields['.plan-design'].fire('change');
+    t.dispatchThroughDom(t.svg,'pointerdown',{clientX:50,clientY:40}); await flushMicrotasks();
+    t.fields['.plan-commit'].fire('click');
+    assert.equal(api.editCalls.length,1);
+    assert.equal(api.previewCalls.length,1);
+    assert.equal(committedLines(t).length,1);
   }
 });

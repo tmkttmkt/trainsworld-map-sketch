@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<title>Map Sketch isolated fixture</title>
+<style>
+  html,body { margin:0; width:100%; height:100%; overflow:hidden; --ui-scale:1; }
+  #map { position:absolute; inset:0; background:#e8edf0; }
+  canvas { display:block; width:100%; height:100%; }
+</style>
+<div id="map"><canvas tabindex="0"></canvas></div>
+<script>
+// Isolated fake host only. No real game, save, network API or extension registration.
+window.confirm = () => true;
+const realAttachShadow = Element.prototype.attachShadow;
+Element.prototype.attachShadow = function (options) { return realAttachShadow.call(this, { ...options, mode:'open' }); };
+const realSetTimeout = window.setTimeout;
+const deadlines = new Map();
+window.setTimeout = (fn, ms, ...args) => {
+  const id = realSetTimeout(fn, ms, ...args);
+  if (ms === 8000) deadlines.set(id, fn);
+  return id;
+};
+const realClearTimeout = window.clearTimeout;
+window.clearTimeout = id => { deadlines.delete(id); realClearTimeout(id); };
+const handlers = {};
+const container = document.querySelector('#map');
+const canvas = document.querySelector('canvas');
+let offset = 0;
+const handler = () => ({ enabled:true, isEnabled() { return this.enabled; }, enable() { this.enabled=true; }, disable() { this.enabled=false; } });
+window.fixture = {
+  edits:0, drops:0, projects:0, marks:0,
+  expire() { for (const [id, fn] of [...deadlines]) { clearTimeout(id); fn(); } },
+  move() { offset+=20; for (const fn of handlers.move || []) fn(); }
+};
+window.trainsworld = { markModded() { fixture.marks++; } };
+const worldState = { version:1, edges:[], nodes:new Map(), save:{stations:[],lines:[]} };
+window.tw = {
+  map: {
+    project(p) { fixture.projects++; return { x:p[0]+offset, y:p[1] }; },
+    unproject(p) { return { lng:p[0]-offset, lat:p[1] }; },
+    getCanvas:() => canvas, getCanvasContainer:() => container, getContainer:() => container,
+    on(ev, fn) { (handlers[ev] ||= []).push(fn); },
+    off(ev, fn) { handlers[ev] = (handlers[ev] || []).filter(x => x!==fn); },
+    panBy([dx]) { offset-=dx; for (const fn of handlers.move || []) fn(); },
+    dragPan:handler(), dragRotate:handler(), boxZoom:handler(), doubleClickZoom:handler(),
+  },
+  frame:() => ({ kind:'local', lon:0, lat:0 }),
+  world:{ peek:() => worldState },
+  lngLatToPack:(x,y) => [x,y], toLngLat:(x,y) => [x,y], anchor:() => ({}),
+  client:{
+    preview(ask, cb) {
+      const pts = [ask.from, ...ask.pis, ask.to].flatMap(p => [p.x,p.y,0]);
+      cb({ ok:true, cost:0, lengthM:100, issues:[], pts:new Float64Array(pts), marks:[] });
+    },
+    edit() { fixture.edits++; return new Promise((resolve, reject) => { fixture.resolve=resolve; fixture.reject=reject; }); },
+    dropPreview() { fixture.drops++; }
+  }
+};
+</script>
+<script src="geometry.js"></script>
+<script src="plan.js"></script>
+<script src="ui.js"></script>
+<script src="renderer.js"></script>
+<script src="connection.js"></script>
+<script src="sketch.js"></script>
+</html>

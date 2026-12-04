@@ -7,8 +7,8 @@
   const geom = mods.geometry;
   const planMod = mods.plan;
   const uiMod = mods.ui;
-  if (!geom || !planMod || !uiMod) {
-    throw new Error('Map Sketch modules (geometry.js / plan.js / ui.js) must be loaded before sketch.js');
+  if (!geom || !planMod || !uiMod || !mods.renderer || !mods.connection) {
+    throw new Error('Map Sketch modules (geometry.js / plan.js / ui.js / renderer.js / connection.js) must be loaded before sketch.js');
   }
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -40,7 +40,7 @@
   let eraserRadiusPx = 14;
 
   let strokes = [];
-  let undoStack = [];
+  const undoStack = [];
 
   // Exclusive interaction state: 'none' | 'drawing' | 'erasing' | 'panning'
   let interaction = 'none';
@@ -70,16 +70,13 @@
   });
   let planState = 'idle'; // 'idle' | 'previewing' | 'ready_to_commit' | 'blocked_preview' | 'committing'
   let planPreviewGen = 0;
-  let planPreviewReqSeq = 0;
-  let activePlanReq = null;
-  // Only our submitted/held preview may be dropped from the shared Newest queue.
-  let planPreviewClient = null;
   let planSelectedIds = [];
   let planAssembled = null;
   let planRouteAsk = null;
   let planPreviewPtsGeo = [];
   let planMarkers = [];
   let planFingerprint = null;
+  let planContext = null;
   let planSummaryText = '線をクリックしてプレビュー';
   let planWarningText = '';
 
@@ -121,6 +118,8 @@
     });
   }
 
+  // Committed stroke objects (including geometry/endpointBlocks) are never mutated.
+  // Only activeStroke/multiPoints are mutable; erasing replaces affected strokes.
   function pushUndo(snapshot) {
     if (!snapshot) return;
     undoStack.push(snapshot);
@@ -161,173 +160,11 @@
     } catch (_) {}
   }
 
-  function buildMultiGeometry(geoPts, mode) {
-    if (mode !== 'curve' || geoPts.length <= 2) {
-      return geoPts.map(geom.clonePoint);
-    }
-    const screenPts = geoPts.map(p => {
-      const q = map.project(p);
-      return [q.x, q.y];
-    });
-    const sampledScreen = geom.sampleCatmullRom(screenPts, 12);
-    return sampledScreen.map(pt => {
-      const ll = map.unproject(pt);
-      return [ll.lng, ll.lat];
-    });
-  }
-
-  function render() {
-    if (!map || !svg) return;
-    svg.replaceChildren();
-    const previewSet = new Set(tool === 'plan-convert' ? planSelectedIds : previewPathIds);
-
-    for (const stroke of strokes) {
-      if (!stroke.geometry || stroke.geometry.length < 2) continue;
-      const ptsAttr = stroke.geometry.map(p => {
-        const q = map.project(p);
-        return `${q.x},${q.y}`;
-      }).join(' ');
-
-      if (previewSet.has(stroke.id)) {
-        const halo = document.createElementNS(SVG_NS, 'polyline');
-        halo.setAttribute('data-role', 'path-highlight');
-        halo.setAttribute('data-stroke-id', stroke.id);
-        halo.setAttribute('points', ptsAttr);
-        halo.setAttribute('fill', 'none');
-        halo.setAttribute('stroke', '#ffffff');
-        halo.setAttribute('stroke-opacity', '0.85');
-        halo.setAttribute('stroke-width', String(stroke.widthPx + 6));
-        halo.setAttribute('stroke-linecap', 'round');
-        halo.setAttribute('stroke-linejoin', 'round');
-        halo.setAttribute('stroke-dasharray', '6 4');
-        svg.append(halo);
-      }
-
-      const path = document.createElementNS(SVG_NS, 'polyline');
-      path.setAttribute('data-stroke-id', stroke.id);
-      path.setAttribute('points', ptsAttr);
-      path.setAttribute('fill', 'none');
-      path.setAttribute('stroke', stroke.colour);
-      path.setAttribute('stroke-width', String(stroke.widthPx));
-      path.setAttribute('stroke-linecap', 'round');
-      path.setAttribute('stroke-linejoin', 'round');
-      svg.append(path);
-    }
-
-    // Active freehand stroke preview
-    if (activeStroke && activeStroke.geometry.length >= 2) {
-      const ptsAttr = activeStroke.geometry.map(p => {
-        const q = map.project(p);
-        return `${q.x},${q.y}`;
-      }).join(' ');
-      const path = document.createElementNS(SVG_NS, 'polyline');
-      path.setAttribute('data-role', 'active-stroke');
-      path.setAttribute('points', ptsAttr);
-      path.setAttribute('fill', 'none');
-      path.setAttribute('stroke', activeStroke.colour);
-      path.setAttribute('stroke-width', String(activeStroke.widthPx));
-      path.setAttribute('stroke-linecap', 'round');
-      path.setAttribute('stroke-linejoin', 'round');
-      svg.append(path);
-    }
-
-    // Multi-point preview (polyline / curve)
-    if (editing && (tool === 'polyline' || tool === 'curve') && multiPoints.length > 0) {
-      const previewGeo = multiHoverGeo && interaction !== 'panning'
-        ? [...multiPoints, multiHoverGeo]
-        : multiPoints;
-      if (previewGeo.length >= 2) {
-        const renderedGeo = buildMultiGeometry(previewGeo, tool);
-        const ptsAttr = renderedGeo.map(p => {
-          const q = map.project(p);
-          return `${q.x},${q.y}`;
-        }).join(' ');
-        const previewLine = document.createElementNS(SVG_NS, 'polyline');
-        previewLine.setAttribute('data-role', 'multi-preview');
-        previewLine.setAttribute('points', ptsAttr);
-        previewLine.setAttribute('fill', 'none');
-        previewLine.setAttribute('stroke', currentColour);
-        previewLine.setAttribute('stroke-width', String(currentWidthPx));
-        previewLine.setAttribute('stroke-opacity', '0.75');
-        previewLine.setAttribute('stroke-dasharray', '6 4');
-        previewLine.setAttribute('stroke-linecap', 'round');
-        previewLine.setAttribute('stroke-linejoin', 'round');
-        svg.append(previewLine);
-      }
-      for (const pt of multiPoints) {
-        const q = map.project(pt);
-        const dot = document.createElementNS(SVG_NS, 'circle');
-        dot.setAttribute('data-role', 'multi-point');
-        dot.setAttribute('cx', String(q.x));
-        dot.setAttribute('cy', String(q.y));
-        dot.setAttribute('r', String(Math.max(4, currentWidthPx * 0.6)));
-        dot.setAttribute('fill', currentColour);
-        dot.setAttribute('stroke', '#ffffff');
-        dot.setAttribute('stroke-width', '1.5');
-        svg.append(dot);
-      }
-    }
-
-    // Plan-line conversion preview (reprojected from geographic coords on every map move)
-    if (editing && tool === 'plan-convert') {
-      if (planPreviewPtsGeo.length >= 2) {
-        const segments = planMod.splitPreviewPointsByHeight(planPreviewPtsGeo);
-        for (const seg of segments) {
-          const ptsAttr = seg.points.map(p => {
-            const q = map.project(p);
-            return `${q.x},${q.y}`;
-          }).join(' ');
-          const line = document.createElementNS(SVG_NS, 'polyline');
-          line.setAttribute('data-role', 'plan-preview');
-          line.setAttribute('data-height-band', seg.band);
-          line.setAttribute('points', ptsAttr);
-          line.setAttribute('fill', 'none');
-          if (seg.band === 'elevated') {
-            line.setAttribute('stroke', '#ff9800');
-            line.setAttribute('stroke-width', '6');
-            line.setAttribute('stroke-dasharray', '10 4');
-          } else if (seg.band === 'tunnel') {
-            line.setAttribute('stroke', '#9c27b0');
-            line.setAttribute('stroke-width', '5');
-            line.setAttribute('stroke-dasharray', '4 4');
-          } else {
-            line.setAttribute('stroke', '#00bcd4');
-            line.setAttribute('stroke-width', '5');
-          }
-          line.setAttribute('stroke-opacity', '0.9');
-          line.setAttribute('stroke-linecap', 'round');
-          line.setAttribute('stroke-linejoin', 'round');
-          svg.append(line);
-        }
-      }
-      for (const m of planMarkers) {
-        const q = map.project([m.lng, m.lat]);
-        const marker = document.createElementNS(SVG_NS, 'circle');
-        const isProblem = m.kind === 'problem';
-        marker.setAttribute('data-role', isProblem ? 'plan-problem-marker' : 'plan-crossing-marker');
-        marker.setAttribute('cx', String(q.x));
-        marker.setAttribute('cy', String(q.y));
-        marker.setAttribute('r', isProblem ? '8' : '6');
-        marker.setAttribute('fill', isProblem ? '#d32f2f' : '#f59e0b');
-        marker.setAttribute('stroke', '#ffffff');
-        marker.setAttribute('stroke-width', isProblem ? '2' : '1.5');
-        svg.append(marker);
-      }
-    }
-
-    // Eraser cursor ring
-    if (editing && tool === 'eraser' && eraserHoverScreen && interaction !== 'panning') {
-      const ring = document.createElementNS(SVG_NS, 'circle');
-      ring.setAttribute('data-role', 'eraser-cursor');
-      ring.setAttribute('cx', String(eraserHoverScreen[0]));
-      ring.setAttribute('cy', String(eraserHoverScreen[1]));
-      ring.setAttribute('r', String(eraserRadiusPx));
-      ring.setAttribute('fill', 'none');
-      ring.setAttribute('stroke', '#ffffff');
-      ring.setAttribute('stroke-width', '2');
-      ring.setAttribute('stroke-dasharray', '4 3');
-      svg.append(ring);
-    }
+  const renderer = mods.renderer.createRenderer(document, cb => window.requestAnimationFrame(cb), geom, planMod);
+  function render(reproject = false) {
+    renderer.request(() => ({ map, svg, strokes, tool, planSelectedIds, previewPathIds,
+      activeStroke, editing, multiPoints, multiHoverGeo, interaction, currentColour,
+      currentWidthPx, planPreviewPtsGeo, planMarkers, eraserHoverScreen, eraserRadiusPx }), reproject);
   }
 
   function cancelActiveInteraction() {
@@ -391,8 +228,8 @@
     if (multiPoints.length < 2) return false;
     if (!multiPoints.some(p => p[0] !== multiPoints[0][0] || p[1] !== multiPoints[0][1])) return false;
     if (!ensureModMarked()) return false;
-    const base = geom.cloneStrokes(strokes);
-    const geometry = buildMultiGeometry(multiPoints, tool);
+    const base = strokes.slice();
+    const geometry = geom.buildMultiGeometry(map, multiPoints, tool);
     const mpp = geom.computeMetersPerPixel(map, multiPoints[0]);
     const stroke = geom.createStroke(idGen, {
       colour: currentColour,
@@ -436,7 +273,7 @@
   function applyPathErase() {
     if (!previewPathIds.length) return false;
     const idSet = new Set(previewPathIds);
-    const base = geom.cloneStrokes(strokes);
+    const base = strokes.slice();
     const next = strokes.filter(s => !idSet.has(s.id));
     if (next.length !== strokes.length) {
       pushUndo(base);
@@ -448,24 +285,9 @@
     return true;
   }
 
-  function dropRemotePreview() {
-    const client = planPreviewClient;
-    planPreviewClient = null;
-    if (!client) return;
-    try {
-      if (typeof client.dropPreview === 'function') {
-        client.dropPreview();
-      }
-    } catch (_) {}
-  }
-
-  function cancelActivePlanPreview() {
-    if (activePlanReq) {
-      const req = activePlanReq;
-      activePlanReq = null;
-      req.cancel();
-    }
-  }
+  const connection = mods.connection.createConnection(window, planMod, () => planPreviewGen);
+  const { getPlanApi, getValidMap, dropRemotePreview, cancelActivePlanPreview, requestSinglePreview } = connection;
+  let activeEdit = null;
 
   function clearPlanPreview(options = {}) {
     const dropRemote = options.dropRemote !== false;
@@ -478,6 +300,7 @@
     planPreviewPtsGeo = [];
     planMarkers = [];
     planFingerprint = null;
+    planContext = null;
     planWarningText = '';
     if (!keepSelection) {
       planSelectedIds = [];
@@ -486,121 +309,6 @@
     }
     render();
     syncUi();
-  }
-
-  function getPlanApi() {
-    const tw = window.tw;
-    if (!tw || !tw.client) return null;
-    if (typeof tw.client.preview !== 'function') return null;
-    if (typeof tw.client.edit !== 'function') return null;
-    if (typeof tw.lngLatToPack !== 'function') return null;
-    if (typeof tw.toLngLat !== 'function') return null;
-    if (typeof tw.anchor !== 'function') return null;
-    return tw;
-  }
-
-  function requestSinglePreview(tw, routeAsk, gen) {
-    return new Promise((resolve, reject) => {
-      const reqId = ++planPreviewReqSeq;
-      let settled = false;
-      let localTimerId = null;
-
-      function clearOwnTimer() {
-        if (localTimerId !== null) {
-          clearTimeout(localTimerId);
-          localTimerId = null;
-        }
-      }
-
-      function finish(fn, arg) {
-        if (settled) return;
-        settled = true;
-        clearOwnTimer();
-        if (activePlanReq && activePlanReq.reqId === reqId) {
-          activePlanReq = null;
-        }
-        fn(arg);
-      }
-
-      if (activePlanReq && activePlanReq.reqId !== reqId) {
-        const prev = activePlanReq;
-        activePlanReq = null;
-        prev.cancel();
-      }
-
-      if (gen !== planPreviewGen) {
-        finish(resolve, { stale: true });
-        return;
-      }
-
-      activePlanReq = {
-        reqId,
-        gen,
-        cancel() {
-          finish(resolve, { stale: true });
-        }
-      };
-
-      localTimerId = setTimeout(() => {
-        localTimerId = null;
-        if (settled) return;
-        if (gen !== planPreviewGen) {
-          finish(resolve, { stale: true });
-          return;
-        }
-        dropRemotePreview();
-        finish(reject, {
-          code: 'timeout',
-          message: 'プレビューがタイムアウトした（8秒）。再プレビューを試すこと。'
-        });
-      }, planMod.PREVIEW_TIMEOUT_MS);
-
-      function onAnswer(answer) {
-        if (settled) return;
-        if (gen !== planPreviewGen) {
-          finish(resolve, { stale: true });
-          return;
-        }
-        try {
-          // Synchronously capture current anchor() inside the callback and project pts/marks to geo coords.
-          const anchorSnap = tw.anchor();
-          const geoAnswer = planMod.convertPreviewAnswerToGeo(answer, anchorSnap, tw.toLngLat);
-          finish(resolve, { stale: false, geoAnswer });
-        } catch (err) {
-          finish(reject, {
-            code: 'error',
-            message: `プレビュー結果の座標変換に失敗した: ${err && err.message ? err.message : String(err)}`
-          });
-        }
-      }
-
-      try {
-        const client = tw.client;
-        planPreviewClient = client;
-        const ret = client.preview(routeAsk, onAnswer);
-        if (ret && typeof ret.then === 'function') {
-          ret.then(
-            res => { if (res !== undefined) onAnswer(res); },
-            err => {
-              if (settled) return;
-              if (gen !== planPreviewGen) {
-                finish(resolve, { stale: true });
-                return;
-              }
-              finish(reject, {
-                code: 'error',
-                message: `プレビュー計算でエラーが発生した: ${err && err.message ? err.message : String(err)}`
-              });
-            }
-          );
-        }
-      } catch (err) {
-        finish(reject, {
-          code: 'error',
-          message: `プレビュー要求の送信に失敗した: ${err && err.message ? err.message : String(err)}`
-        });
-      }
-    });
   }
 
   function checkPlanFingerprintUnchanged(tw, expectedFp, selectedIds, activeConfig) {
@@ -620,6 +328,7 @@
     planPreviewPtsGeo = [];
     planMarkers = [];
     planFingerprint = null;
+    planContext = null;
     planSummaryText = '計算中に状態変化を検知';
     planWarningText = message || 'プレビュー計算中にゲーム状態・原画・設定が変化したため確定を禁止した。再プレビューを実行すること。';
     setStatus('計算中に状態変化を検知したため停止。再プレビューが必要。');
@@ -639,6 +348,7 @@
     planPreviewPtsGeo = [];
     planMarkers = [];
     planFingerprint = null;
+    planContext = null;
     planWarningText = '';
 
     if (!planSelectedIds.length) {
@@ -681,6 +391,11 @@
     }
 
     const tw = getPlanApi();
+    if (tw && connection.editBlock(tw, selectedSourceIds(planSelectedIds))) {
+      planState = 'blocked_preview';
+      planWarningText = '送信済み編集の結果が不明、または同じ原画の追加が確認済みであるため、重複追加を禁止している。原画は保持されている。';
+      setStatus(planWarningText); render(); syncUi(); return;
+    }
     if (!tw) {
       planState = 'blocked_preview';
       planSummaryText = '変換APIが利用できない';
@@ -693,6 +408,7 @@
 
     const spec = planMod.getTrackKindSpec(planConfig.kind);
     const activeConfig = planMod.normalizePlanConfig(planConfig);
+    const initialContext = connection.context(tw);
     const initialFingerprint = planMod.computePlanFingerprint({
       tw,
       strokes,
@@ -723,7 +439,7 @@
         if (res.stale || myGen !== planPreviewGen) return;
 
         const midFpCheck = checkPlanFingerprintUnchanged(tw, initialFingerprint, planSelectedIds, activeConfig);
-        if (!midFpCheck.match) {
+        if (!connection.isCurrent(initialContext) || !midFpCheck.match) {
           blockPlanForStateChange();
           return;
         }
@@ -785,6 +501,7 @@
       planPreviewPtsGeo = [];
       planMarkers = [];
       planFingerprint = null;
+      planContext = null;
       planSummaryText = 'プレビュー取得に失敗';
       planWarningText = err && err.message ? err.message : 'プレビュー取得に失敗した。';
       setStatus('計画線プレビューに失敗した。');
@@ -796,7 +513,7 @@
     if (myGen !== planPreviewGen) return;
 
     const preFinalFpCheck = checkPlanFingerprintUnchanged(tw, initialFingerprint, planSelectedIds, activeConfig);
-    if (!preFinalFpCheck.match) {
+    if (!connection.isCurrent(initialContext) || !preFinalFpCheck.match) {
       blockPlanForStateChange();
       return;
     }
@@ -811,6 +528,7 @@
         planState = 'blocked_preview';
         planRouteAsk = null;
         planFingerprint = null;
+        planContext = null;
         planSummaryText = `${spec.label}: プレビュー不成立`;
         planWarningText = `計画線を生成できないため確定不可（${issueText}）。`;
         setStatus('計画線プレビュー不成立。設定や経路を見直して再プレビューすること。');
@@ -827,6 +545,7 @@
       planState = 'blocked_preview';
       planRouteAsk = null;
       planFingerprint = null;
+      planContext = null;
       planMarkers = lastMarksInfo.flatCrossings.map(m => ({
         lng: m.lng,
         lat: m.lat,
@@ -855,6 +574,7 @@
 
     planPreviewPtsGeo = chosenGeo.ptsGeo;
     planFingerprint = initialFingerprint;
+    planContext = initialContext;
     planState = 'ready_to_commit';
     planRouteAsk = bestEligible.routeAsk;
     planMarkers = chosenMarks.flatCrossings.map(m => ({
@@ -874,6 +594,11 @@
     syncUi();
   }
 
+  function selectedSourceIds(ids) {
+    const selected = new Set(ids);
+    return strokes.filter(s => selected.has(s.id)).map(s => s.sourceId || s.id);
+  }
+
   async function commitPlanRoute() {
     if (planState !== 'ready_to_commit' || !planRouteAsk) return false;
     if (!ensureModMarked()) {
@@ -886,6 +611,7 @@
       planState = 'blocked_preview';
       planRouteAsk = null;
       planFingerprint = null;
+      planContext = null;
       planWarningText = '計画線追加APIが利用できないため確定できない。原画は保持されている。';
       render();
       syncUi();
@@ -894,10 +620,11 @@
 
     const activeConfig = planMod.normalizePlanConfig(planConfig);
     const fpCheck = checkPlanFingerprintUnchanged(tw, planFingerprint, planSelectedIds, activeConfig);
-    if (!fpCheck.match) {
+    if (!connection.isCurrent(planContext) || !fpCheck.match) {
       planState = 'blocked_preview';
       planRouteAsk = null;
       planFingerprint = null;
+      planContext = null;
       planWarningText = 'プレビュー後にゲーム状態・原画・設定が変化したため確定を中止した。再プレビューを実行すること。';
       setStatus('状態変化を検知したため確定を中止。再プレビューが必要。');
       render();
@@ -915,61 +642,50 @@
     setStatus('計画線を追加中...');
     syncUi();
 
-    try {
-      // edit() does not drain the shared preview queue. Release ours before
-      // sending, so a later edit answer cannot drop a new game-tool preview.
-      dropRemotePreview();
-      const editResult = await Promise.resolve(tw.client.edit({ op: 'route', ...askToSend }));
-      if (editResult === false || (editResult && typeof editResult === 'object' && editResult.ok === false)) {
-        throw new Error(editResult && editResult.error ? String(editResult.error) : '計画線追加が拒否された');
-      }
-      if (!editResult || typeof editResult !== 'object' || editResult.ok !== true) {
-        dropRemotePreview();
-        planState = 'blocked_preview';
-        planRouteAsk = null;
-        planFingerprint = null;
-        planSummaryText = '計画線追加の結果不明';
-        planWarningText = '計画線追加の応答が不明（無回答または形式外）だったため成功とみなさず原画を保持した。二重追加を防ぐため地図上の計画線を確認してから必要に応じて再プレビューすること。';
-        setStatus('計画線追加の結果が不明なため原画を保持した。二重送信に注意し地図を確認すること。');
-        render();
-        syncUi();
-        return false;
-      }
-
-      if (shouldErase && selectedSnapshot.length > 0) {
-        const idSet = new Set(selectedSnapshot);
-        const base = geom.cloneStrokes(strokes);
-        const next = strokes.filter(s => !idSet.has(s.id));
-        if (next.length !== strokes.length) {
-          pushUndo(base);
-          strokes = next;
-        }
-      }
-
-      dropRemotePreview();
-      planState = 'idle';
-      planSelectedIds = [];
-      planAssembled = null;
-      planRouteAsk = null;
-      planPreviewPtsGeo = [];
-      planMarkers = [];
-      planFingerprint = null;
-      planSummaryText = '計画線を追加した。次の線をクリックしてプレビュー可能。';
-      planWarningText = '';
-      setStatus('計画線を追加した。ツールを解除するとゲームのCtrl+Zで元に戻せる。');
-      render();
-      syncUi();
-      return true;
-    } catch (err) {
+    const commitGeneration = planPreviewGen;
+    const submitted = connection.submitEdit(tw, askToSend, selectedSourceIds(selectedSnapshot));
+    activeEdit = submitted;
+    const outcome = await submitted.wait;
+    if (activeEdit === submitted) activeEdit = null;
+    if (commitGeneration !== planPreviewGen) return false;
+    if (submitted.context && !connection.isCurrent(submitted.context)) submitted.detached = true;
+    if (outcome.status !== 'success' || submitted.detached) {
       planState = 'blocked_preview';
       planRouteAsk = null;
       planFingerprint = null;
-      planWarningText = `計画線追加に失敗または拒否された（${err && err.message ? err.message : String(err)}）。原画は保持されている。`;
-      setStatus('計画線追加に失敗したため原画を保持した。');
-      render();
-      syncUi();
-      return false;
+      planContext = null;
+      planSummaryText = outcome.status === 'failure' ? '計画線追加が拒否された' : '計画線追加の結果不明';
+      planWarningText = outcome.status === 'failure'
+        ? '計画線追加が明示的に拒否された。原画は保持されている。'
+        : '計画線追加の結果は不明である。原画は保持されている。通常操作へ戻れるが、結果不明の送信がある間は同じクライアントへの追加を禁止する。地図上の結果を確認すること。';
+      setStatus(planWarningText);
+      render(); syncUi(); return false;
     }
+
+    if (shouldErase && selectedSnapshot.length > 0) {
+      const idSet = new Set(selectedSnapshot);
+      const base = strokes.slice();
+      const next = strokes.filter(s => !idSet.has(s.id));
+      if (next.length !== strokes.length) {
+        pushUndo(base);
+        strokes = next;
+      }
+    }
+
+    planState = 'idle';
+    planSelectedIds = [];
+    planAssembled = null;
+    planRouteAsk = null;
+    planPreviewPtsGeo = [];
+    planMarkers = [];
+    planFingerprint = null;
+    planContext = null;
+    planSummaryText = '計画線を追加した。次の線をクリックしてプレビュー可能。';
+    planWarningText = '';
+    setStatus('計画線を追加した。ツールを解除するとゲームのCtrl+Zで元に戻せる。');
+    render();
+    syncUi();
+    return true;
   }
 
   function disableMapHandlers() {
@@ -1061,7 +777,7 @@
     if (tool === 'freehand') {
       if (interaction !== 'none') finishActiveInteraction(e);
       const pt = geoPoint(e);
-      pendingUndoBase = geom.cloneStrokes(strokes);
+      pendingUndoBase = strokes.slice();
       activeStroke = geom.createStroke(idGen, {
         colour: currentColour,
         widthPx: currentWidthPx,
@@ -1098,7 +814,7 @@
     if (tool === 'eraser') {
       if (interaction !== 'none') finishActiveInteraction(e);
       const scr = screenPoint(e);
-      pendingUndoBase = geom.cloneStrokes(strokes);
+      pendingUndoBase = strokes.slice();
       eraseChanged = false;
       eraserLastScreen = scr;
       eraserHoverScreen = scr;
@@ -1378,7 +1094,7 @@
     if (nextTool !== 'none' && (!ready || !panel.isVisible())) return;
     if (tool === nextTool) return;
     if (nextTool !== 'none' && !editing) {
-      if (!window.trainsworld || typeof window.trainsworld.markModded !== 'function') {
+      if (!connection.hasModApi()) {
         setStatus('MOD登録APIがないためツールを使えない。');
         syncUi();
         return;
@@ -1429,6 +1145,10 @@
   }
 
   function deactivateForHidden() {
+    if (activeEdit && activeEdit.detach) {
+      activeEdit.detach(); activeEdit = null;
+      planPreviewGen += 1; planState = 'blocked_preview';
+    }
     const hadTransient = interaction !== 'none' || multiPoints.length > 0 || !!multiHoverGeo ||
       previewPathIds.length > 0 || planSelectedIds.length > 0 ||
       (planState !== 'idle' && planState !== 'committing') || tool !== 'none' || editing;
@@ -1472,7 +1192,7 @@
     if (planState !== 'committing') clearPlanPreview({ dropRemote: true });
     if (!strokes.length) return;
     if (!confirm('描画した線をすべて消す？')) return;
-    pushUndo(geom.cloneStrokes(strokes));
+    pushUndo(strokes.slice());
     strokes = [];
     render();
     syncUi();
@@ -1481,20 +1201,10 @@
   // Bind panel UI events
   function ensureModMarked() {
     if (!consentGranted) return false;
-    const api = window.trainsworld;
-    if (!api || typeof api.markModded !== 'function') {
-      setStatus('MOD登録APIがないため描画できない。');
-      return false;
-    }
-    try {
-      // The game's API is idempotent and latches the mark for subsequent games.
-      // Revalidate at operation boundaries, never on every pointermove.
-      if (api.markModded('Map Sketch') === false) throw new Error('MOD registration refused');
-      return true;
-    } catch (_) {
-      setStatus('MOD登録に失敗したため描画できない。');
-      return false;
-    }
+    const result = connection.markModded();
+    if (result === 'ok') return true;
+    setStatus(result === 'missing' ? 'MOD登録APIがないため描画できない。' : 'MOD登録に失敗したため描画できない。');
+    return false;
   }
 
   if (els.undo) els.undo.addEventListener('click', performUndo);
@@ -1618,20 +1328,6 @@
     });
   }
 
-  function getValidMap() {
-    const candidate = window.tw && window.tw.map;
-    if (!candidate || typeof candidate.project !== 'function' || typeof candidate.unproject !== 'function') {
-      return null;
-    }
-    if (typeof candidate.getCanvas !== 'function' || typeof candidate.getCanvasContainer !== 'function') {
-      return null;
-    }
-    const c = candidate.getCanvas();
-    const cc = candidate.getCanvasContainer();
-    if (!c || !cc || cc.isConnected === false) return null;
-    return candidate;
-  }
-
   function detachMap() {
     deactivateForHidden();
     const listeners = mapEventBindings.get(map);
@@ -1694,7 +1390,7 @@
           // Maps without off() keep one dormant binding, reused on reattach.
           // Ignore detached maps and callbacks retained after off().
           if (!ready || map !== candidate || mapEventBindings.get(candidate) !== listeners) return;
-          render();
+          render(true);
           if (ev === 'resize') panel.reposition();
         };
         listeners.set(ev, listener);
@@ -1706,7 +1402,7 @@
     setStatus('通常操作。ツールを選ぶと使え、同じツールをもう一度押すと解除。');
     panel.setAvailable(true);
     panel.bindLayoutObservers(() => mapContainer);
-    render();
+    render(true);
     syncUi();
     return true;
   }
@@ -1731,6 +1427,10 @@
     if (syncingEnv) return;
     syncingEnv = true;
     try {
+      if (activeEdit && !connection.isCurrent(activeEdit.context)) {
+        activeEdit.detach(); activeEdit = null;
+        clearPlanPreview({ dropRemote: false });
+      }
       const candidate = getValidMap();
       if (ready && candidate !== map) {
         detachMap();

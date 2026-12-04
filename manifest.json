@@ -5,7 +5,7 @@
   "description": "Draw geographic planning lines on the Trainsworld map.",
   "content_scripts": [{
     "matches": ["https://anita.garden/trainsworld/*"],
-    "js": ["geometry.js", "plan.js", "ui.js", "sketch.js"],
+    "js": ["geometry.js", "plan.js", "ui.js", "renderer.js", "connection.js", "sketch.js"],
     "run_at": "document_idle",
     "world": "MAIN"
   }]

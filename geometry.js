@@ -579,7 +579,23 @@
     return best ? best.stroke : null;
   }
 
+  function buildMultiGeometry(map, geoPts, mode) {
+    if (mode !== 'curve' || geoPts.length <= 2) {
+      return geoPts.map(clonePoint);
+    }
+    const screenPts = geoPts.map(p => {
+      const q = map.project(p);
+      return [q.x, q.y];
+    });
+    const sampledScreen = sampleCatmullRom(screenPts, 12);
+    return sampledScreen.map(pt => {
+      const ll = map.unproject(pt);
+      return [ll.lng, ll.lat];
+    });
+  }
+
   const api = {
+    buildMultiGeometry,
     DEFAULT_COLOUR,
     DEFAULT_WIDTH_PX,
     MIN_WIDTH_PX,
