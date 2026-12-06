@@ -1705,9 +1705,9 @@ function attachMockTwPlanApi(t, opts = {}) {
   };
 }
 
-test('TW-000017 unit: manifest v0.3.5 load order and 4 track kinds RouteAsk contract', () => {
+test('TW-000017 unit: manifest v0.3.6 load order and 4 track kinds RouteAsk contract', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.version, '0.3.5');
+  assert.equal(manifest.version, '0.3.6');
   const scripts = manifest.content_scripts[0].js;
   assert.ok(scripts.includes('plan.js'));
   assert.ok(scripts.indexOf('plan.js') < scripts.indexOf('sketch.js'));
