@@ -13,6 +13,73 @@ const geom = require('./geometry.js');
 const planMod = require('./plan.js');
 const uiMod = require('./ui.js');
 
+// Ground-metre fixtures around the equator, independent of screen zoom.
+const joinGeo = ([x, y]) => [x / 111195.0802335329, y / 111195.0802335329];
+function joinStroke(id, pts) {
+  return { id, sourceId:id, colour:'#16a6c7', widthPx:4, metersPerPixel:20, geometry:pts.map(joinGeo) };
+}
+const joinLeft = [[-1500,100],[-1000,0],[-500,0],[90,0],[95,0],[100,0]];
+const joinRight = [[40,100],[45,99],[60,95],[80,80],[400,0],[900,-60],[1600,-60]];
+
+test('near endpoints of selected separate strokes become one midpoint without a backward connector', () => {
+  const strokes=[joinStroke('left',joinLeft),joinStroke('right',joinRight)];
+  const original=JSON.stringify(strokes);
+  for(const s of strokes) { for(const p of s.geometry) Object.freeze(p); Object.freeze(s.geometry); Object.freeze(s); }
+  const ids=geom.findConnectedSameColourPath(strokes,'left');
+  assert.deepEqual(ids,['left','right']);
+  const result=planMod.assembleOrderedPath(strokes,ids);
+  assert.equal(result.joinAdjustments.length,1);
+  const j=result.joinAdjustments[0];
+  const expected=joinGeo([70,50]);
+  assert.ok(Math.hypot(j.midpoint[0]-expected[0],j.midpoint[1]-expected[1])*111195.0802335329<0.001);
+  assert.ok(j.removed>2,'dense end samples are trimmed as well as the two endpoints');
+  assert.ok(result.points.every((p,i,a)=>!i||p[0]>=a[i-1][0]),'the connector never doubles back');
+  assert.deepEqual(result.points.slice(0,3),strokes[0].geometry.slice(0,3));
+  assert.deepEqual(result.points.slice(-3),strokes[1].geometry.slice(-3));
+  assert.deepEqual(result.points[0],strokes[0].geometry[0]);
+  assert.deepEqual(result.points.at(-1),strokes[1].geometry.at(-1));
+  assert.ok(result.sourcePoints.some(p=>p[0]===strokes[0].geometry.at(-1)[0]));
+  assert.ok(planMod.measureBidirectionalErrorM(result.sourcePoints,result.points).maxErrorM>30,'reported deviation must include the removed original hook');
+  assert.equal(JSON.stringify(strokes),original,'source drawings are never edited');
+});
+
+test('the same local shape inside one stroke is not smoothed by join cleanup',()=>{
+  const stroke=joinStroke('single',[...joinLeft,...joinRight]);
+  const result=planMod.assembleOrderedPath([stroke],['single']);
+  assert.deepEqual(result.points,stroke.geometry);
+  assert.deepEqual(result.sourcePoints,stroke.geometry);
+  assert.deepEqual(result.joinAdjustments,[]);
+});
+
+test('join cleanup is independent of individual stroke direction',()=>{
+  const a=joinStroke('left',joinLeft),b=joinStroke('right',joinRight);
+  const forward=planMod.assembleOrderedPath([a,b],['left','right']);
+  const backwards=planMod.assembleOrderedPath([a,{...b,geometry:b.geometry.slice().reverse()}],['left','right']);
+  assert.deepEqual(backwards.points,forward.points);
+  const reverse=planMod.assembleOrderedPath([a,b],['right','left']);
+  assert.deepEqual(reverse.points.slice().reverse(),forward.points);
+});
+
+test('coincident endpoints and distant unselected strokes retain their geometry',()=>{
+  const a=joinStroke('a',[[0,0],[100,0]]),b=joinStroke('b',[[100,0],[200,0]]);
+  const result=planMod.assembleOrderedPath([a,b],['a','b']);
+  assert.deepEqual(result.points,[[0,0],[100,0],[200,0]].map(joinGeo));
+  assert.deepEqual(result.joinAdjustments,[]);
+  const far=joinStroke('far',[[2000,0],[3000,0]]);
+  const ids=geom.findConnectedSameColourPath([a,far],'a');
+  assert.deepEqual(ids,['a']);
+  assert.deepEqual(planMod.assembleOrderedPath([a,far],ids).points,a.geometry);
+});
+
+test('a chain of short strokes keeps its outer endpoints and finite local joins',()=>{
+  const strokes=[joinStroke('a',[[0,0],[100,0]]),joinStroke('b',[[95,2],[110,3]]),joinStroke('c',[[108,2],[500,0]])];
+  const result=planMod.assembleOrderedPath(strokes,['a','b','c']);
+  assert.deepEqual(result.points[0],strokes[0].geometry[0]);
+  assert.deepEqual(result.points.at(-1),strokes[2].geometry.at(-1));
+  assert.equal(result.joinAdjustments.length,2);
+  assert.ok(result.points.every(p=>p.every(Number.isFinite)));
+});
+
 function createClassList() {
   const set = new Set();
   return {
@@ -1705,9 +1772,9 @@ function attachMockTwPlanApi(t, opts = {}) {
   };
 }
 
-test('TW-000017 unit: manifest v0.3.6 load order and 4 track kinds RouteAsk contract', () => {
+test('TW-000017 unit: manifest v0.3.7 load order and 4 track kinds RouteAsk contract', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.version, '0.3.6');
+  assert.equal(manifest.version, '0.3.7');
   const scripts = manifest.content_scripts[0].js;
   assert.ok(scripts.includes('plan.js'));
   assert.ok(scripts.indexOf('plan.js') < scripts.indexOf('sketch.js'));

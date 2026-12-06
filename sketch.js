@@ -464,7 +464,10 @@
           break;
         }
 
-        const errInfo = planMod.measureBidirectionalErrorM(assembled.points, geoAns.ptsGeo);
+        const errInfo = planMod.measureBidirectionalErrorM(assembled.sourcePoints, geoAns.ptsGeo);
+        const fitError = assembled.joinAdjustments.length
+          ? planMod.measureBidirectionalErrorM(assembled.points, geoAns.ptsGeo)
+          : errInfo;
         const marksInfo = planMod.inspectPreviewMarks(geoAns.marksGeo, activeConfig.ramp);
         lastErrorInfo = errInfo;
 
@@ -479,7 +482,7 @@
           }
         }
 
-        if (errInfo.maxErrorM <= spec.tolM) {
+        if (fitError.maxErrorM <= spec.tolM) {
           break;
         }
 
@@ -585,7 +588,8 @@
     }));
     const trackText = activeConfig.single ? '単線' : '複線';
     const costText = Number.isFinite(chosenGeo.cost) ? ` / 費用 ${Math.round(chosenGeo.cost)}` : '';
-    planSummaryText = `${spec.label} (${trackText} / 設計${activeConfig.design}km/h) / 長さ ${lenM}m / 原画との最大ずれ ${maxErrM.toFixed(1)}m（参考）${costText}\n必要なら追加後に計画線の形状を調整できる。`;
+    const joinText = assembled.joinAdjustments.length ? ` / 継ぎ目 ${assembled.joinAdjustments.length}箇所を調整` : '';
+    planSummaryText = `${spec.label} (${trackText} / 設計${activeConfig.design}km/h) / 長さ ${lenM}m / 原画との最大ずれ ${maxErrM.toFixed(1)}m（参考）${costText}${joinText}\n必要なら追加後に計画線の形状を調整できる。`;
     planWarningText = chosenMarks.count > 0
       ? `注意: 平面交差が ${chosenMarks.count} 箇所含まれる（立体交差OFF）。`
       : '';

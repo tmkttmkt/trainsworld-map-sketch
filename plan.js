@@ -186,6 +186,8 @@
       return {
         strokeIds: [],
         points: [],
+        sourcePoints: [],
+        joinAdjustments: [],
         totalLengthM: 0,
         startEndDistM: 0,
         isClosedLoop: false,
@@ -225,22 +227,47 @@
       }
     }
 
-    const points = [];
-    for (const seg of oriented) {
-      for (const pt of seg) {
-        if (!points.length || haversineMeters(points[points.length - 1], pt) >= 0.5) {
-          points.push(pt);
+    function flatten(segments) {
+      const points = [];
+      for (const seg of segments) {
+        for (const pt of seg) {
+          if (!points.length || haversineMeters(points[points.length - 1], pt) >= 0.5) {
+            points.push(pt.slice());
+          }
         }
       }
+      const exactEnd = segments[segments.length - 1].at(-1);
+      if (points.length >= 2) points[points.length - 1] = exactEnd.slice();
+      else if (points.length === 1 && haversineMeters(points[0], exactEnd) > 1e-6) points.push(exactEnd.slice());
+      return points;
     }
-    // Always preserve exact final endpoint if it was deduplicated away.
-    const lastSeg = oriented[oriented.length - 1];
-    const exactEnd = lastSeg[lastSeg.length - 1];
-    if (points.length >= 2) {
-      points[points.length - 1] = exactEnd;
-    } else if (points.length === 1 && haversineMeters(points[0], exactEnd) > 1e-6) {
-      points.push(exactEnd);
+
+    const sourcePoints = flatten(oriented);
+    const joinAdjustments = [];
+    // These neighbours have already passed the endpoint distance/direction and
+    // erase-boundary checks in findConnectedSameColourPath. Joining their two
+    // distinct endpoints literally can create a short backward connector.
+    // Move only their end caps to one midpoint; keep the original strokes intact.
+    for (let i = 1; i < oriented.length; i++) {
+      const left = oriented[i - 1], right = oriented[i];
+      const a = left.at(-1), b = right[0];
+      const gapM = haversineMeters(a, b);
+      if (gapM < 0.5) continue;
+      const deltaLng = ((b[0] - a[0] + 540) % 360) - 180;
+      const midpoint = [((a[0] + deltaLng * 0.5 + 540) % 360) - 180, (a[1] + b[1]) * 0.5];
+      left.pop();
+      let rightStart = 1;
+      let removed = 2;
+      // Dense freehand samples inside the gap-sized end cap would otherwise
+      // recreate the same hook around the midpoint. Preserve each segment's
+      // far end (including an earlier join) and all geometry outside that cap.
+      while (left.length > 1 && haversineMeters(left.at(-1), midpoint) < gapM) { left.pop(); removed++; }
+      while (rightStart < right.length - 1 && haversineMeters(right[rightStart], midpoint) < gapM) { rightStart++; removed++; }
+      left.push(midpoint.slice());
+      right.splice(0, rightStart, midpoint.slice());
+      joinAdjustments.push({ between: [list[i - 1].id, list[i].id], endpoints: [a.slice(), b.slice()], midpoint, gapM, removed });
     }
+    const points = flatten(oriented);
 
     let totalLengthM = 0;
     for (let i = 1; i < points.length; i++) {
@@ -255,6 +282,8 @@
     return {
       strokeIds: list.map(s => s.id),
       points,
+      sourcePoints,
+      joinAdjustments,
       totalLengthM,
       startEndDistM,
       isClosedLoop,
