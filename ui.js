@@ -376,6 +376,7 @@
               <input type="checkbox" class="plan-erase">
               <span>変換後に原画を消去</span>
             </label>
+            <p class="hint">追加前プレビュー: 白縁の青い破線<br>地上: 破線 / 高架: 長い破線 / 地下: 点線</p>
             <p class="plan-summary">線をクリックしてプレビュー</p>
             <p class="plan-warning hidden"></p>
             <div class="row">

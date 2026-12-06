@@ -1,105 +1,69 @@
 # Trainsworld Map Sketch
 
-Trainsworld の地図上に建設計画の線を描き、ゲーム内の未建設計画線へ変換する Chrome / Edge 向けの実験的な拡張機能である。ゲーム本体を変更しない。
+**v4.0 · 非公式の試用版 / Unofficial preview** · Chrome / Edge
 
-## 状態
+[Download ZIP / 配布ZIP](https://github.com/tmkttmkt/trainsworld-map-sketch/releases/download/v4.0/trainsworld-map-sketch-4.0.zip) · [Release notes / 更新内容](https://github.com/tmkttmkt/trainsworld-map-sketch/releases/tag/v4.0)
 
-**v0.3.7 試用版。** [配布ZIP](https://github.com/tmkttmkt/trainsworld-map-sketch/releases/download/v0.3.7/trainsworld-map-sketch-0.3.7-preview.zip) ／ [リリースと更新説明](https://github.com/tmkttmkt/trainsworld-map-sketch/releases/tag/v0.3.7)
+## 日本語
 
-v0.3.7では、複数の手描き線をまとめて計画線へ変換する際、近い端点を中間点へまとめ、継ぎ目付近の密集点を整理する。継ぎ目で局所的に折り返す形を抑える処理であり、1本の手描き線内の形や元の手描き線は変更しない。原画との最大ずれは調整前の線を基準に表示する。極端に短い線の連続など、すべての接続形状で折り返しを防ぐ保証はない。
+Trainsworldの地図に線を手描きし、ゲーム内の未建設計画線へ変換する拡張機能。ゲーム本体は変更しない。
 
-73件の自動テストが成功した。公開ゲームの隔離したChromiumで2本の手描き線の選択・本体プレビュー・未建設計画線の追加を確認し、追加後も元の2本が残り、pageerrorは0件だった。画像を模した再現入力では、同じ本体WASMによる比較で継ぎ目の東西方向の後戻り量が3.38mから0mになった。これは実セーブそのものを使った比較ではない。
+### 導入・更新
 
-v0.3.5から、編集応答が戻らない場合の入力復旧、原画保持と重複送信防止、SVG描画の再利用、Undo履歴の軽量化、本体API接続と描画の責務分割を反映した。Nodeの単体・DOM/APIモック68件が成功し、実ブラウザーの隔離した模擬ページでもEnter確定・折り畳み・応答期限後の入力復旧・遅い成功時の原画保持を確認している。
+1. ZIPを展開し、中の `trainsworld-map-sketch` を固定フォルダーへ置く。
+2. `chrome://extensions` または `edge://extensions` でデベロッパーモードを有効にし、「パッケージ化されていない拡張機能を読み込む」から、そのフォルダーを選ぶ。
+3. **別のテスト用セーブ**で [Trainsworldを開く](https://anita.garden/trainsworld/?debug=1)。**URLの `debug=1` は必須。付けないとパネルは表示されない。** 地図が開くと右側にMap Sketchが表示される。
 
-2026-12-07に公開ゲームを独立したテスト用Chromiumの新規セーブで起動し、折れ線の描画とEnter確定、本体WASMによる通常鉄道のプレビュー、未建設計画線の追加、「変換後に原画を消去」、拡張のUndoによる原画復元、Escapeによる通常操作復帰、本体のUndo APIによる追加取消、パネルの折り畳みを確認した。操作中のpageerrorは0件だった。全交通種別・高さ・交差条件・通信障害・大規模データを公開ゲーム上で網羅したものではないため、引き続き試用版とする。
+更新時は既存の導入フォルダーを新版で上書きし、拡張管理画面で拡張を再読み込みした後、ゲームのタブも再読み込みする。旧版と新版を二重に読み込まないこと。別フォルダーへ移す場合は、旧版を削除してから新版を読み込む。
 
-デバッグ用 `window.tw`（`map` / `client` / `world` / `anchor` / 座標変換）に依存し、本家の変更で使えなくなる場合がある。手描き線はタブを閉じると消える。永続保存・共有・エクスポートは未実装。
+### 使い方
 
-## 機能と操作
+- **フリーハンド・折れ線・曲線**で描画。折れ線・曲線はクリックで点を置き、`Enter`で確定、`Backspace`で1点戻す。
+- 編集中も**右ドラッグで地図移動、ホイールでズーム**。同じツールを再クリック、または`Escape`で取消・解除する。
+- **消しゴム**で一部を消去、**まとめ消し**でつながった同色経路を選び「消去を適用」。**元に戻す**は最大50操作。
+- **計画にする**で交通種別・設計速度などを選び、同色経路をクリック。**白縁の青い破線が追加前のプレビュー**。「計画線を追加」で未建設計画線として追加する。原画は初期設定では残る。
+- 高さは**地上＝破線、高架＝長い破線、地下＝点線**で表示。設計速度はカーブ形状の目安で、走行速度の保証ではない。追加後はゲーム側で形状を調整できる。
 
-1. **ツールを直接選択・再クリックで解除**: 初期状態はツール未選択（通常操作）でゲームをそのまま操作できる。展開時に表示されるツール（フリーハンド・折れ線・曲線・消しゴム・まとめ消し・計画にする）を選べば、そのまま使える。別の開始・終了操作は不要。選択中と同じツールボタンをもう一度押す（または `Escape`）とツールを解除して通常操作へ戻る。別のツールボタンを押すとそのツールへ直接切り替わる。初めてツールを使う際だけ、セーブへのMOD記録について確認する。
-2. **地図移動とズーム（編集中）**: 編集中も**右ドラッグで地図移動**、**ホイールでズーム**が可能。右クリック単発でゲームの選択・建設・回転・コンテキストメニューは発動しない。左ドラッグ描画・消去中に右ドラッグを始めると進行中の描線を安全に終了して移動する。
-3. **線の色と太さ**: プリセット8色・任意色ピッカーと太さ（1〜24 px、既定 4 px）を新規描画ごとに選択できる。設定を変更しても既に描いた線は変わらない。
-4. **描画ツール**:
-   - **フリーハンド**: 左ドラッグで自由曲線を描く。
-   - **折れ線**: 左クリックで頂点を順に追加し、**Enter または確定**で完成する（ダブルクリックでも可）。地図で点を置く際にフォーカスを地図へ移すため、選択ツールボタンにフォーカスが残っていた場合も、その後の Enter は下書きを確定する。「1点戻す」(`Backspace`)・「取消」(`Escape`) に対応。
-   - **曲線**: 左クリックで通過点を追加し、平滑曲線（Catmull-Rom 補間）として確定する。
-5. **部分消しゴム**: ドラッグでなぞった部分だけを色に関係なく削り、残った両側へ分割する。消しゴム半径は 4〜48 px で調整可能。
-6. **まとめ消し**: つながった同色の線が対象。線をクリックすると、端点同士が自然につながる同色の単一経路をズーム非依存の物理スケール判定でハイライト表示する。「消去を適用」で一括消去する（2段階確認）。
-7. **計画にする**:
-   - 同色経路をクリックすると、ゲーム本体の `window.tw.client.preview` で未建設計画線のプレビューを生成し、原画を残したまま高さ別（地上・高架・地下）と原画との最大ずれ（参考値）を表示する。
-   - 変換前に **交通種別**（通常鉄道 / 軌道鉄道 / 高速鉄道 / BRT 専用走行路）、**単線/複線**（通常鉄道・軌道鉄道は複線初期値で単線切替可、高速鉄道・BRT は本体仕様どおり複線固定）、**設計速度**（曲線の曲がり具合を決める目安。実際の走行速度を保証するものではない）、**立体交差**（初期値 ON）、**変換後に原画を消去**（初期値 OFF）を選択できる。
-   - **立体交差 ON**: 上越し・下越しが成立せず平面交差へフォールバックした場合は問題箇所を赤マーカーで示し、確定を禁止する。**立体交差 OFF**: 許可される平面交差を注意表示したうえで確定可能。
-   - **非対応条件とラフ原画の扱い**: 他路線への自動接続は行わない（詳細調整は人間が行う）。始点と終点が 10m 未満の閉ループや本体が計画線を生成できない場合は確定を停止し、原画は変更しない。手描き線は大まかな経路指定として扱い、本体が有効かつ立体交差条件を満たす計画線候補を生成できた場合は、原画とのずれを参考表示したうえで「計画線を追加」できる（細かな形状調整は計画線追加後にゲーム側で行う）。自動再分割の途中で後続候補が失敗・悪化しても、同一世代・同一ゲーム状態内で得た最良の有効候補を保持して提示する。
-   - **確定と復旧**: 本人が「計画線を追加」を押した場合のみ、単一の未建設計画線編集（`client.edit({ op: "route", ... })`）を 1 回だけ実行する（直接建設・課金・`constructAll` は行わない）。プレビュー計算中または確定前にゲーム状態・原画・設定が変化した場合は確定を禁止し再プレビューを要求する。`ok: true` の明示成功時のみ確定完了とし、明示的な拒否・通信例外・無回答・結果不明時は原画を保持する。8秒で応答待ちを打ち切り、Escape・ツール切替・Undo・通常操作へ戻せる。これは送信済み編集の取消や失敗を意味しない。結果不明の送信はクライアント単位で記録し、再プレビューやツール切替では解除しない。同じ原画の送信予約はクライアントを交換しても引き継ぐ。遅い応答は送信記録だけを更新し、その時点のプレビューや原画を操作しない。遅い明示成功後も同じ原画とその消去断片の再追加を禁止し、明示的な拒否だけがその予約を解除する。追加した計画線はツールを解除した後にゲームの `Ctrl+Z` で元に戻せる。既定では原画を保持し、「変換後に原画を消去」が ON の場合のみ拡張の Undo 履歴へ積んで消去する。
-8. **元に戻す / 全消去**: 操作単位（描画1本・部分消去1ドラッグ・まとめ消し1回・変換後原画消去1回・全消去1回）で最大50件まで `元に戻す`（または `Ctrl+Z` / `Cmd+Z`）が可能。
-9. **表示制御・テーマ追従と配置**: 地図ゲームを開いていない時（タイトル画面 `html.choosing` 中・地図未取得時・本体 `ui-hidden` 時）はパネルを非表示にし、選択ツール解除と入力解放を行う（確定済みの手描き線は保持する）。タイトル画面を長く表示してからゲームを開いた場合も自動で表示する。ゲーム本体の CSS 変数（ライト/ダーク・カラーテーマ・UI倍率）に追従し、パネルは画面右端から12pxに固定する。計算情報（実セレクタ `#debug`）の拡大後の可視DOM矩形を避け、その下へ8px空けて配置する。ResizeObserver と `#debug-root` の直下要素・表示属性の限定監視により、行数や高さ・表示非表示・UI倍率・遅延出現に追随する。計算情報の文字更新だけでは全DOM走査や再描画を行わない。パネル内部スクロールは持たず全内容を自然な高さで表示するため、画面が低い場合や計算情報・設定項目が多い場合は画面外へはみ出すことがある。高さが足りなくても計算情報へ重ね直さず、表示の判断は本人に残す。地図領域の幅やツール変更によって左へ移動しない。パネル右上の `−` / `+` で「Map Sketch」のタイトルと `+` ボタンだけの小さなヘッダー1行へ折り畳め、説明・操作ボタン・ツール一覧・設定・ヒントをすべて非表示にして幅と高さを縮める。折り畳みだけではツール解除や描画確定・取消を行わず、`+` で展開すると選択ツール・色/太さ・手描き線・未確定下書き・計画プレビューなどの状態を維持したまま戻る。折り畳み状態でも `Escape` による下書き・プレビュー取消やツール解除はそのまま機能する。
+### 使用前に
 
-編集中の `Ctrl/Cmd+Z` は履歴が空でもゲームへ渡さない。Redo（`Ctrl/Cmd+Shift+Z`、`Ctrl/Cmd+Y`）もゲームへ渡さないが、手描き線のRedoは未実装である。折れ線・曲線の `Enter` / `Backspace` は空の下書きでも拡張が処理する。地図上の `Escape` は下書きや選択プレビューがあれば取消し、何もなければツールを解除して通常操作へ戻る。計画線追加の通信待機中は最大8秒まで切替を受け付けず、期限後は操作できる。画面非表示や接続変更を検知した際も待機を解除する。パネル内の入力・選択欄・編集可能テキストではネイティブのキー操作を優先し、ゲームへ伝播させない。描画後に本人が明示的にフォーカスした「1点戻す」「取消」「確定」やツールボタンの Enter も標準のボタン操作として扱う。ツールを解除するとこのキー制御を解除する。
+- **ツールを使うとセーブにMOD記録が残り、ランキング対象外になる。** 初回使用時に確認が出る。
+- **手描き線はタブ内だけに保持し、再読み込み・タブを閉じる操作で消える。** 保存・共有・エクスポートは未対応。追加済み計画線はゲーム側のデータになる。
+- 実験的なデバッグAPIに依存し、本体更新で動かなくなる場合がある。閉ループや他路線への自動接続は非対応。極端に短い線の継ぎ目など、すべての形をきれいに変換できる保証はない。
+- 追加結果が不明な場合は原画を保持し、重複防止のため再追加を止めることがある。応答待ちは8秒で操作を解放するが、送信済み操作の取消を意味しない。
 
-## ローカル回帰確認
+## English
 
-`node --test test.cjs frame-test.cjs` で計73件を確認する。近接した別描線の端点統合、原画の不変性、描画方向の反転、同一点・非選択線、短い3本の連続を含む。既存54件の操作・フォーカス・配置・折り畳み・プレビュー検証に加え、編集応答の喪失、遅い成功・拒否・通信例外・形式外応答、地図・クライアント・座標系・ゲームのロード世代交換、送信予約の維持、消去断片を使った重複送信の防止、消去入力の不変性、描画集約を対象とする。大半の入力モックはフレームを即時実行し、描画集約試験だけは明示的にフレームを進める。NodeのDOM/APIモックと実ブラウザーの検証は区別する。
+Draw route sketches on the Trainsworld map and convert them into the game's unbuilt plans. This unofficial extension does not modify the game itself. **The extension UI is currently in Japanese.**
 
-実ブラウザー用の模擬ホストは `browser-fixture.html`、確認コードは `browser-check.js` である。依存の追加は不要で、作業フォルダーから `python -m http.server 8766 --bind 127.0.0.1` を起動し、許可されたホスト管理のPlaywrightでこのURLを専用タブに開き、確認コードを実行する。模擬ホストだけでShadow DOMを開き、MOD確認と本体APIを代替し、8秒タイマーを手動発火する。ブラウザーを非表示にするとホスト環境で `requestAnimationFrame` が止まり、操作待機がタイムアウトする場合がある。今回の成功した実行では折り畳みが268×約362pxから約121×38pxへ縮み、実マウスによる折れ線・フリーハンド、Enter確定、期限後のEscape復帰、1回だけのedit送信、遅い成功時の原画・現在の警告の保持が通った。100回の合成pointermoveでは静的な点の再投影0回・元のSVG要素の保持を確認した。専用ブラウザーコンテキストとCDP接続はホストに拒否されたため使用していない。実ゲーム・本番セーブ・ランキング用ゲームには触れていない。今回のレビュー修正では、実モジュールをブラウザーで実行し、cash tickのsaveラッパー交換で文脈を保持すること、通常の編集応答をsuccessのまま受け取ること、同じ内容でもロード世代変更を検知することを確認した。更新した確認コードでは、tick後の正常成功と原画消去ON・Undoも通り、通常編集1回と結果不明編集1回の計2回だけを送信した。これはローカル模擬APIでの検証であり、本体コードの読解や実ゲーム結合とは区別する。
+### Install or update
 
-部分消去で生じた端点は、消去時に存在した線へ接続許容距離だけで再接続しない。元の未消去端点の接続は維持し、消去後に新たに描いた線による橋渡しは可能である。この切断情報は追加の部分消去やUndoでも保持される。
+1. Extract the ZIP and keep the included `trainsworld-map-sketch` folder in a permanent location.
+2. Open `chrome://extensions` or `edge://extensions`, enable **Developer mode**, then choose **Load unpacked** and select that folder.
+3. [Open Trainsworld](https://anita.garden/trainsworld/?debug=1) with a **separate test save**. **The URL must include `debug=1`; without it, the panel will not appear.** Map Sketch appears on the right once the map opens.
 
-## 実装の構成と性能上の範囲
+To update, replace the files in your existing installation folder, reload the extension, then reload the game tab. Do not load two copies. If moving to another folder, remove the old extension before loading the new one.
 
-manifestと模擬ページはともに `geometry.js` → `plan.js` → `ui.js` → `renderer.js` → `connection.js` → `sketch.js` の順で読み込む。権限・MAIN world・MOD登録・ランキング判定は従来どおりである。
+### Use
 
-| ファイル | 責務 |
-| --- | --- |
-| geometry.js | 描線・消去・経路判定・曲線の幾何計算 |
-| plan.js | 計画線候補・評価・座標変換・状態の指紋 |
-| ui.js | 既存パネルのDOM・テーマ・配置・可視性 |
-| renderer.js | SVG描画、フレーム集約、確定済み描線の要素と投影結果の保持 |
-| connection.js | 実験的な本体APIの取得・MOD登録・preview所有権・通信期限・送信記録 |
-| sketch.js | 入力・ツール・原画とUndo・変換の操作手順 |
+- Draw with **Freehand / Polyline / Curve** (フリーハンド / 折れ線 / 曲線). For polylines and curves, click to place points, press `Enter` to finish or `Backspace` to remove the last point.
+- **Right-drag to pan and scroll to zoom** while editing. Click the active tool again, or use `Escape`, to cancel or leave the tool.
+- Use **Eraser** (消しゴム) for partial removal, or **Group erase** (まとめ消し) to select a connected same-colour path and apply removal. **Undo** (元に戻す) supports up to 50 operations.
+- Choose **Convert to plan** (計画にする), set the transport type and design speed, then click a same-colour path. **Blue dashes with a white outline mark the pending preview.** Click **Add plan** (計画線を追加) to add an unbuilt plan. Original sketches are kept by default.
+- Height patterns: **ground = dashes, elevated = long dashes, tunnel = dots**. Design speed guides curve geometry; it does not guarantee operating speed. You can adjust the plan in the game after adding it.
 
-描画依頼は最新状態を読む1つの `requestAnimationFrame` にまとめる。確定済み描線は参照が変わった場合と地図move/resize時だけ投影し直す。ハイライト、下書き、消しゴム、計画線と高さマーカーは現在の状態へ追従する。消去・Undoによる描線の増減時には重なり順も復元する。
+### Before using
 
-Nodeの120本×100点の試験では、100回の消しゴムカーソル移動を1フレームにまとめ、静的な12,000点の再投影0回・カーソル要素生成1回・120本のSVG要素保持を確認した。move/resize計80イベントは12,000点の投影1巡にまとまり、静的SVGを生成し直さない。追加の100回の描画moveでは現在の101点だけを1巡投影した。時間閾値ではなく、投影回数・生成回数・要素同一性を検査している。
+- **Using the tools marks the save as modded and excludes it from rankings.** A confirmation appears on first use.
+- **Sketches exist only in the current tab and disappear on reload or when the tab closes.** Persistent storage, sharing and export are not available. Added plans become game data.
+- The extension depends on experimental debug APIs and may break after game updates. Closed loops and automatic connections to existing routes are unsupported. Not every sketch, including very short joins, can be converted smoothly.
+- If an edit's outcome is unknown, the sketch is retained and further submissions may be blocked to prevent duplicates. Controls recover after an 8-second wait; this does not cancel the submitted edit.
 
-Undoは最大50件の配列を保持し、確定済み描線を共有する。確定済みの座標・色・切断情報を書き換える処理はなく、可変なのは確定前の下書きだけであり、部分消去は変更した線を新しい断片へ置き換える。凍結した入力を使う消去試験と既存の消去・取消・Undo回帰で確認した。これにより各履歴で全座標を複製する負担を除いたが、配列の参照と履歴で必要な古い断片は保持する。
+## 検証・開発 / Validation and development
 
-残る上限は、1描画フレームごとの描線一覧走査、移動時の全点投影、下書き・計画プレビューの再生成、消去・ヒット判定の全点走査である。消しゴムは入力された移動経路を失わないよう各イベントで判定するため、SVG更新を集約しても判定費用は残る。大規模データ用の空間索引やUndo方式の全面変更は導入していない。
+自動テスト73件に加え、公開ゲームと隔離した模擬ページで主要操作を確認。全交通種別・高さ・交差条件・大規模データを網羅した保証ではない。
 
-正式な編集ID照合・取消は利用できない。ゲーム文脈は接続・worldストア・座標系に加え、公開デバッグAPIの `moneyState.peek().game` を値として保持して比較する。これはゲームの永続IDではなく、worker内のロード世代番号である。通常の資金更新や自身の編集で作り直されるworld/save/moneyスナップショットの参照をゲーム識別に使わない。network version等によるプレビュー失効判定は従来どおりであり、編集成功後のnetwork version変更を別ゲームとは扱わない。取得済みのロード世代は既存の通常API `client.edit(payload, false, game)` へ渡すため、loaded通知後・money更新前の間にも、古い経路はworkerの世代照合で拒否される。世代が取得不能な場合は従来の1引数呼び出しを使い、内部gameStampにはアクセスしない。
+73 automated tests pass. Core flows have also been checked in the published game and an isolated mock page; transport types, heights, crossings and large networks are not exhaustively covered.
 
-この判断は、本体の公開ソース（確認時HEAD `fbcaa5a7b9bc770960931e5ce38811fa6782d3b7`）を読んだ根拠による。本体は変更していない。
+[技術情報・検証範囲 / Technical notes and test scope](docs/TECHNICAL.md)
 
-| 本体の箇所 | 確認した意味 |
-| --- | --- |
-| app/src/main.ts:1007–1023 | デバッグ `window.tw` がclient・world・frame・moneyStateを公開する |
-| app/src/main.ts:363 / app/src/game/world.ts:25 | clientとworld signalはページで保持されるため、それだけではロードを識別できない |
-| app/src/workers/clockClient.ts:747–754,1746–1760 | toWorldはstateごとにsaveラッパーを新規生成し、moneyとworldを更新する |
-| app/src/workers/protocol.ts:480–483 / app/src/workers/clockMoney.ts:298–305 | MoneyState.gameはworkerのロード回数で、moneyスナップショットへ値を載せる |
-| app/src/workers/clockMain.ts:607–641 | ロード・新規ゲーム・再構築のrestartで世代を増やし、loadedとstateを送信する |
-| app/src/workers/clockClient.ts:2210–2229 / app/src/workers/clock.worker.ts:757–763 | 通常editの第3引数は作成元世代であり、workerは世代違いを明示拒否する |
-| app/src/workers/clockClient.ts:1923–1950 / app/src/game/cities.ts:81–87 | ロードは既存clientのまま進み、同じ座標系になることもある |
-
-レビュー追加6件では、通常tick中と確定前のプレビュー維持、自身の編集結果によるnetwork/save更新後の正常成功・原画消去ONとUndo、同じnetwork version・同じ内容の別ゲーム、期限後成功・拒否・通信例外・形式外応答からの新規原画保護、moneyState不在時の動作、loaded通知とmoney更新の間の世代違い拒否を実モジュールで確認する。既存のsave参照交換テストは、同一内容でもロード世代が変わる実際の契約を検査するものへ修正した。
-
-この公開面は正式な安定APIではない。moneyStateが不在・null・読取不能の場合はロード世代を不明として、取得可能な接続・ストア・座標系と画面非表示による世代失効を使う。短命save参照への代替は行わず、通常tickで毎回失効させない。この場合、他の公開値も一切変わらない同一内容のゲーム交換を識別できないという限界がある。既知のロード世代が消える・変わる場合は失効させる。どの場合も結果不明の予約と期限後成功の原画予約はタブ内に保持するため、結果が永久に返らなければそのクライアントへの追加は停止したままである。ページ再読込を自動再送や成功確認の代用にはしない。
-
-## 試す方法と更新手順
-
-### 初回導入
-1. このリポジトリを **安定した固定フォルダー**（例: `Downloads` の一時展開先ではなく専用の固定フォルダー）へ配置する。
-2. Chrome の `chrome://extensions` または Edge の `edge://extensions` でデベロッパーモードを有効にし、「パッケージ化されていない拡張機能を読み込む」から配置したフォルダーを選ぶ。
-3. 実験用の別セーブを用意し、`https://anita.garden/trainsworld/?debug=1` を開く。
-4. 地図が開くとパネルが表示されるので、使いたいツールを直接選ぶ。初回の確認文を読んでから描画・消去・「計画にする」を行い、選択中のツールをもう一度押して通常操作に戻る。
-
-### 更新手順（旧版との二重読み込み禁止）
-- **旧版と新版を同時に読み込まないこと。** 二重読み込みすると古い `content_scripts` と競合し、パネル重複や誤動作の原因になる。
-- 拡張機能を更新する場合は、既存の導入済みフォルダーを新版ファイルで上書きし、`chrome://extensions` / `edge://extensions` で該当拡張の「更新（再読み込み）」を押す。
-- 別のフォルダーへ移す場合は、先に拡張管理画面から **旧版の「Trainsworld Map Sketch」を削除** してから、新しい安定フォルダーを読み込み直し、開いている Trainsworld タブを再読込する。
-
-## 注意
-
-本人の初回ツール使用確認後にゲームの `trainsworld.markModded` を呼ぶ。確認した本家ソースでは、このAPIは冪等で、同じページで後から開くゲームにもMOD記録を引き継ぐ。拡張もツール使用開始・描画操作の開始と確定・計画線追加の確定時にAPIを再確認し、毎moveでは呼ばない。APIの不在・例外・明示的な拒否時は新規描画や計画線追加を確定しない。MODの記録はセーブに残りランキング対象外となる。大切なセーブでは使わず、別セーブで試すこと。
-
-描画内容はタブ内だけに保持し、外部へ送信しない。拡張機能は該当ゲームページでのみ動く。ゲームの製作者とは無関係の非公式プロジェクトである。
+描画内容を外部へ送信しない。ゲーム製作者とは無関係の非公式プロジェクトである。 / Sketch data is not sent to an external service. This project is unofficial and is not affiliated with the game creator.

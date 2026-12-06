@@ -139,19 +139,21 @@
             line.setAttribute('data-height-band', seg.band);
             line.setAttribute('points', ptsAttr);
             line.setAttribute('fill', 'none');
-            if (seg.band === 'elevated') {
-              line.setAttribute('stroke', '#ff9800');
-              line.setAttribute('stroke-width', '6');
-              line.setAttribute('stroke-dasharray', '10 4');
-            } else if (seg.band === 'tunnel') {
-              line.setAttribute('stroke', '#9c27b0');
-              line.setAttribute('stroke-width', '5');
-              line.setAttribute('stroke-dasharray', '4 4');
-            } else {
-              line.setAttribute('stroke', '#00bcd4');
-              line.setAttribute('stroke-width', '5');
-            }
-            line.setAttribute('stroke-opacity', '0.9');
+            // A pending conversion must remain distinct from the game's plan lines.
+            const dash = seg.band === 'elevated' ? '14 5' : seg.band === 'tunnel' ? '3 6' : '8 6';
+            const outline = document.createElementNS(SVG_NS, 'polyline');
+            outline.setAttribute('data-role', 'plan-preview-outline');
+            outline.setAttribute('points', ptsAttr);
+            outline.setAttribute('fill', 'none');
+            outline.setAttribute('stroke', '#ffffff');
+            outline.setAttribute('stroke-width', '8');
+            outline.setAttribute('stroke-dasharray', dash);
+            outline.setAttribute('stroke-linecap', 'round');
+            outline.setAttribute('stroke-linejoin', 'round');
+            appendDynamic(outline);
+            line.setAttribute('stroke', '#29a8df');
+            line.setAttribute('stroke-width', '4');
+            line.setAttribute('stroke-dasharray', dash);
             line.setAttribute('stroke-linecap', 'round');
             line.setAttribute('stroke-linejoin', 'round');
             appendDynamic(line);
