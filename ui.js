@@ -131,6 +131,8 @@
         padding-bottom: 0;
         gap: 8px;
       }
+      .language { width: auto; max-width: 95px; }
+      .panel.collapsed .language { display: none; }
       .title {
         font-size: 13px;
         font-weight: 700;
@@ -282,7 +284,7 @@
     `;
   }
 
-  function createPanel(doc, win) {
+  function createPanel(doc, win, i18n) {
     const host = doc.createElement('div');
     host.setAttribute('data-tw-map-sketch', 'panel');
     host.style.cssText = 'position:fixed;right:12px;top:56px;z-index:2147483640;pointer-events:none;display:none';
@@ -298,68 +300,69 @@
       <div class="panel">
         <div class="header">
           <span class="title">Map Sketch</span>
-          <button type="button" class="collapse-btn" title="折り畳み切替" aria-expanded="true">−</button>
+          <select class="language" aria-label="Language / 言語"><option value="ja">日本語</option><option value="en">English</option></select>
+          <button type="button" class="collapse-btn" title="折り畳み切替" data-i18n-title="折り畳み切替" aria-expanded="true">−</button>
         </div>
-        <p class="status">地図を待機中</p>
+        <p class="status" data-i18n="地図を待機中">地図を待機中</p>
         <div class="row primary-row">
-          <button type="button" class="undo" disabled>元に戻す</button>
-          <button type="button" class="clear" disabled>全消去</button>
+          <button type="button" class="undo" disabled data-i18n="元に戻す">元に戻す</button>
+          <button type="button" class="clear" disabled data-i18n="全消去">全消去</button>
         </div>
           <div class="section tools-section">
-            <div class="label"><span>ツール</span></div>
+            <div class="label"><span data-i18n="ツール">ツール</span></div>
             <div class="row tool-row">
-              <button type="button" class="tool-btn" data-tool="freehand" aria-pressed="false">フリーハンド</button>
-              <button type="button" class="tool-btn" data-tool="polyline" aria-pressed="false">折れ線</button>
-              <button type="button" class="tool-btn" data-tool="curve" aria-pressed="false">曲線</button>
-              <button type="button" class="tool-btn" data-tool="eraser" aria-pressed="false">消しゴム</button>
-              <button type="button" class="tool-btn" data-tool="same-colour" aria-pressed="false">まとめ消し</button>
-              <button type="button" class="tool-btn" data-tool="plan-convert" aria-pressed="false">計画にする</button>
+              <button type="button" class="tool-btn" data-tool="freehand" aria-pressed="false" data-i18n="フリーハンド">フリーハンド</button>
+              <button type="button" class="tool-btn" data-tool="polyline" aria-pressed="false" data-i18n="折れ線">折れ線</button>
+              <button type="button" class="tool-btn" data-tool="curve" aria-pressed="false" data-i18n="曲線">曲線</button>
+              <button type="button" class="tool-btn" data-tool="eraser" aria-pressed="false" data-i18n="消しゴム">消しゴム</button>
+              <button type="button" class="tool-btn" data-tool="same-colour" aria-pressed="false" data-i18n="まとめ消し">まとめ消し</button>
+              <button type="button" class="tool-btn" data-tool="plan-convert" aria-pressed="false" data-i18n="計画にする">計画にする</button>
             </div>
           </div>
         <div class="body">
           <div class="section stroke-section hidden">
-            <div class="label"><span>線の色</span><span class="colour-code">#ff5349</span></div>
+            <div class="label"><span data-i18n="線の色">線の色</span><span class="colour-code">#ff5349</span></div>
             <div class="swatches">
               ${swatchHtml}
-              <input type="color" class="colour-input" value="#ff5349" title="任意の色を選択">
+              <input type="color" class="colour-input" value="#ff5349" title="任意の色を選択" data-i18n-title="任意の色を選択">
             </div>
-            <div class="label"><span>線の太さ</span><span class="width-value">4 px</span></div>
+            <div class="label"><span data-i18n="線の太さ">線の太さ</span><span class="width-value">4 px</span></div>
             <input type="range" class="width-input" min="1" max="24" step="1" value="4">
           </div>
           <div class="section eraser-section hidden">
-            <div class="label"><span>消しゴム半径</span><span class="eraser-value">14 px</span></div>
+            <div class="label"><span data-i18n="消しゴム半径">消しゴム半径</span><span class="eraser-value">14 px</span></div>
             <input type="range" class="eraser-input" min="4" max="48" step="1" value="14">
           </div>
           <div class="section multi-section hidden">
-            <div class="label"><span>複数点描画</span><span class="multi-count">0 点</span></div>
+            <div class="label"><span data-i18n="複数点描画">複数点描画</span><span class="multi-count">0 点</span></div>
             <div class="row">
-              <button type="button" class="multi-commit" disabled>確定</button>
-              <button type="button" class="multi-back" disabled>1点戻す</button>
-              <button type="button" class="multi-cancel" disabled>取消</button>
+              <button type="button" class="multi-commit" disabled data-i18n="確定">確定</button>
+              <button type="button" class="multi-back" disabled data-i18n="1点戻す">1点戻す</button>
+              <button type="button" class="multi-cancel" disabled data-i18n="取消">取消</button>
             </div>
           </div>
           <div class="section path-section hidden">
-            <div class="label"><span>まとめ消し</span><span class="path-count">0 本</span></div>
-            <p class="hint path-hint">つながった同色の線が対象</p>
+            <div class="label"><span data-i18n="まとめ消し">まとめ消し</span><span class="path-count">0 本</span></div>
+            <p class="hint path-hint" data-i18n="つながった同色の線が対象">つながった同色の線が対象</p>
             <div class="row">
-              <button type="button" class="path-apply danger" disabled>消去を適用</button>
-              <button type="button" class="path-cancel" disabled>解除</button>
+              <button type="button" class="path-apply danger" disabled data-i18n="消去を適用">消去を適用</button>
+              <button type="button" class="path-cancel" disabled data-i18n="解除">解除</button>
             </div>
           </div>
           <div class="section plan-section hidden">
-            <div class="label"><span>計画にする</span><span class="plan-count">0 本</span></div>
-            <div class="label"><span>交通種別</span></div>
+            <div class="label"><span data-i18n="計画にする">計画にする</span><span class="plan-count">0 本</span></div>
+            <div class="label"><span data-i18n="交通種別">交通種別</span></div>
             <select class="plan-kind">
-              <option value="regular">通常鉄道</option>
-              <option value="tram">軌道鉄道</option>
-              <option value="hsr">高速鉄道</option>
-              <option value="busway">BRT（専用走行路）</option>
+              <option value="regular" data-i18n="通常鉄道">通常鉄道</option>
+              <option value="tram" data-i18n="軌道鉄道">軌道鉄道</option>
+              <option value="hsr" data-i18n="高速鉄道">高速鉄道</option>
+              <option value="busway" data-i18n="BRT（専用走行路）">BRT（専用走行路）</option>
             </select>
             <label class="check-row">
               <input type="checkbox" class="plan-single">
-              <span class="plan-single-label">単線（既定: 複線）</span>
+              <span class="plan-single-label" data-i18n="単線（既定: 複線）">単線（既定: 複線）</span>
             </label>
-            <div class="label"><span>設計速度</span></div>
+            <div class="label"><span data-i18n="設計速度">設計速度</span></div>
             <select class="plan-design">
               <option value="60">60 km/h</option>
               <option value="80">80 km/h</option>
@@ -367,25 +370,25 @@
               <option value="120">120 km/h</option>
               <option value="160" selected>160 km/h</option>
             </select>
-            <p class="hint plan-speed-note">曲線の曲がり具合を決める目安。実際の走行速度を保証するものではない。</p>
+            <p class="hint plan-speed-note" data-i18n="曲線の曲がり具合を決める目安。実際の走行速度を保証するものではない。">曲線の曲がり具合を決める目安。実際の走行速度を保証するものではない。</p>
             <label class="check-row">
               <input type="checkbox" class="plan-ramp" checked>
-              <span>立体交差（不成立時は停止）</span>
+              <span data-i18n="立体交差（不成立時は停止）">立体交差（不成立時は停止）</span>
             </label>
             <label class="check-row">
               <input type="checkbox" class="plan-erase">
-              <span>変換後に原画を消去</span>
+              <span data-i18n="変換後に原画を消去">変換後に原画を消去</span>
             </label>
-            <p class="hint">追加前プレビュー: 白縁の青い破線<br>地上: 破線 / 高架: 長い破線 / 地下: 点線</p>
-            <p class="plan-summary">線をクリックしてプレビュー</p>
+            <p class="hint"><span data-i18n="追加前プレビュー: 白縁の青い破線">追加前プレビュー: 白縁の青い破線</span><br><span data-i18n="地上: 破線 / 高架: 長い破線 / 地下: 点線">地上: 破線 / 高架: 長い破線 / 地下: 点線</span></p>
+            <p class="plan-summary" data-i18n="線をクリックしてプレビュー">線をクリックしてプレビュー</p>
             <p class="plan-warning hidden"></p>
             <div class="row">
-              <button type="button" class="plan-commit" disabled>計画線を追加</button>
-              <button type="button" class="plan-repreview" disabled>再プレビュー</button>
-              <button type="button" class="plan-cancel" disabled>解除</button>
+              <button type="button" class="plan-commit" disabled data-i18n="計画線を追加">計画線を追加</button>
+              <button type="button" class="plan-repreview" disabled data-i18n="再プレビュー">再プレビュー</button>
+              <button type="button" class="plan-cancel" disabled data-i18n="解除">解除</button>
             </div>
           </div>
-          <p class="hint edit-hint hidden">右ドラッグで地図移動 / ホイールでズーム</p>
+          <p class="hint edit-hint hidden" data-i18n="右ドラッグで地図移動 / ホイールでズーム">右ドラッグで地図移動 / ホイールでズーム</p>
         </div>
       </div>`;
 
@@ -400,6 +403,7 @@
       shadow,
       panel: panelEl,
       collapseBtn: q('.collapse-btn'),
+      language: q('.language'),
       status: q('.status'),
       undo: q('.undo'),
       clear: q('.clear'),
@@ -438,6 +442,20 @@
       planRepreview: q('.plan-repreview'),
       planCancel: q('.plan-cancel')
     };
+
+    function localizePanel() {
+      host.setAttribute('lang', i18n.language);
+      for (const el of qAll('[data-i18n]')) el.textContent = i18n.text(el.getAttribute('data-i18n'));
+      for (const el of qAll('[data-i18n-title]')) el.setAttribute('title', i18n.text(el.getAttribute('data-i18n-title')));
+      for (const sw of els.swatches) {
+        const colour = PRESET_COLOURS.find(c => c.hex === sw.getAttribute('data-colour'));
+        if (colour) sw.setAttribute('title', `${i18n.text(colour.label)} (${colour.hex})`);
+      }
+      if (els.language) els.language.value = i18n.language;
+    }
+    localizePanel();
+    if (els.language) els.language.addEventListener('change', () => i18n.setLanguage(els.language.value));
+    i18n.subscribe(() => { localizePanel(); reposition(); });
 
     let collapsed = false;
     function setCollapsed(next) {
@@ -691,20 +709,20 @@
       if (els.eraserValue) els.eraserValue.textContent = `${state.eraserRadiusPx} px`;
 
       const multiPts = Number(state.multiPointCount) || 0;
-      if (els.multiCount) els.multiCount.textContent = `${multiPts} 点`;
+      if (els.multiCount) els.multiCount.textContent = i18n.text(i18n.message('{count} 点', { count: multiPts }));
       if (els.multiCommit) els.multiCommit.disabled = multiPts < 2;
       if (els.multiBack) els.multiBack.disabled = multiPts < 1;
       if (els.multiCancel) els.multiCancel.disabled = multiPts < 1;
 
       const pathCount = Number(state.pathPreviewCount) || 0;
-      if (els.pathCount) els.pathCount.textContent = `${pathCount} 本`;
+      if (els.pathCount) els.pathCount.textContent = i18n.text(i18n.message('{count} 本', { count: pathCount }));
       if (els.pathApply) els.pathApply.disabled = pathCount < 1;
       if (els.pathCancel) els.pathCancel.disabled = pathCount < 1;
 
       if (state.plan) {
         const p = state.plan;
         const planBusy = p.status === 'previewing' || p.status === 'committing';
-        if (els.planCount) els.planCount.textContent = `${Number(p.selectedCount) || 0} 本`;
+        if (els.planCount) els.planCount.textContent = i18n.text(i18n.message('{count} 本', { count: Number(p.selectedCount) || 0 }));
         if (els.planKind) {
           els.planKind.value = p.kind || 'regular';
           els.planKind.disabled = p.status === 'committing';
@@ -714,7 +732,7 @@
           els.planSingle.disabled = !p.allowSingle || p.status === 'committing';
         }
         if (els.planSingleLabel) {
-          els.planSingleLabel.textContent = p.allowSingle ? '単線（既定: 複線）' : '複線固定（本体仕様）';
+          els.planSingleLabel.textContent = i18n.text(p.allowSingle ? '単線（既定: 複線）' : '複線固定（本体仕様）');
         }
         if (els.planDesign) {
           const speeds = Array.isArray(p.designSpeeds) ? p.designSpeeds : [60, 80, 100, 120, 160];
@@ -741,10 +759,10 @@
           els.planErase.disabled = p.status === 'committing';
         }
         if (els.planSummary) {
-          els.planSummary.textContent = p.summaryText || '線をクリックしてプレビュー';
+          els.planSummary.textContent = i18n.text(p.summaryText || '線をクリックしてプレビュー');
         }
         if (els.planWarning) {
-          const warn = p.warningText || '';
+          const warn = i18n.text(p.warningText || '');
           els.planWarning.textContent = warn;
           setSectionHidden(els.planWarning, !warn);
         }

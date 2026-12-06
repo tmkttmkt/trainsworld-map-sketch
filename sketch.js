@@ -7,8 +7,8 @@
   const geom = mods.geometry;
   const planMod = mods.plan;
   const uiMod = mods.ui;
-  if (!geom || !planMod || !uiMod || !mods.renderer || !mods.connection) {
-    throw new Error('Map Sketch modules (geometry.js / plan.js / ui.js / renderer.js / connection.js) must be loaded before sketch.js');
+  if (!geom || !planMod || !uiMod || !mods.renderer || !mods.connection || !mods.i18n) {
+    throw new Error('Map Sketch modules (i18n.js / geometry.js / plan.js / ui.js / renderer.js / connection.js) must be loaded before sketch.js');
   }
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -21,7 +21,9 @@
     'touchstart', 'touchmove', 'touchend'
   ];
 
-  const panel = uiMod.createPanel(document, window);
+  const i18n = mods.i18n.createI18n(window);
+  const { message: msg } = i18n;
+  const panel = uiMod.createPanel(document, window, i18n);
   const { els } = panel;
 
   const idGen = geom.createIdGenerator('s');
@@ -77,7 +79,7 @@
   let planMarkers = [];
   let planFingerprint = null;
   let planContext = null;
-  let planSummaryText = '線をクリックしてプレビュー';
+  let planSummaryText = msg('線をクリックしてプレビュー');
   let planWarningText = '';
 
   // Saved map handler states before entering editing mode
@@ -85,11 +87,14 @@
   let captureBound = false;
   const handledEvents = typeof WeakSet === 'function' ? new WeakSet() : null;
 
-  function setStatus(text) {
-    if (els.status) els.status.textContent = text;
+  let statusMessage = msg('地図を待機中');
+  function setStatus(value) {
+    statusMessage = value;
+    if (els.status) els.status.textContent = i18n.text(value);
   }
 
   function syncUi() {
+    if (els.status) els.status.textContent = i18n.text(statusMessage);
     const spec = planMod.getTrackKindSpec(planConfig.kind);
     panel.syncState({
       ready,
@@ -305,7 +310,7 @@
     if (!keepSelection) {
       planSelectedIds = [];
       planAssembled = null;
-      planSummaryText = '線をクリックしてプレビュー';
+      planSummaryText = msg('線をクリックしてプレビュー');
     }
     render();
     syncUi();
@@ -329,9 +334,9 @@
     planMarkers = [];
     planFingerprint = null;
     planContext = null;
-    planSummaryText = '計算中に状態変化を検知';
-    planWarningText = message || 'プレビュー計算中にゲーム状態・原画・設定が変化したため確定を禁止した。再プレビューを実行すること。';
-    setStatus('計算中に状態変化を検知したため停止。再プレビューが必要。');
+    planSummaryText = msg('計算中に状態変化を検知');
+    planWarningText = message || msg('プレビュー計算中にゲーム状態・原画・設定が変化したため確定を禁止した。再プレビューを実行すること。');
+    setStatus(msg('計算中に状態変化を検知したため停止。再プレビューが必要。'));
     render();
     syncUi();
   }
@@ -354,8 +359,8 @@
     if (!planSelectedIds.length) {
       planState = 'idle';
       planAssembled = null;
-      planSummaryText = '線をクリックしてプレビュー';
-      setStatus('計画にする: 対象となる線をクリック。');
+      planSummaryText = msg('線をクリックしてプレビュー');
+      setStatus(msg('計画にする: 対象となる線をクリック。'));
       render();
       syncUi();
       return;
@@ -366,9 +371,9 @@
 
     if (assembled.isTooShort) {
       planState = 'blocked_preview';
-      planSummaryText = '経路が短すぎるため変換不可';
-      planWarningText = '経路長が10m未満のため計画線へ変換できない。';
-      setStatus('計画にする: 経路が短すぎるため停止。');
+      planSummaryText = msg('経路が短すぎるため変換不可');
+      planWarningText = msg('経路長が10m未満のため計画線へ変換できない。');
+      setStatus(msg('計画にする: 経路が短すぎるため停止。'));
       render();
       syncUi();
       return;
@@ -380,11 +385,11 @@
         lng: assembled.points[0][0],
         lat: assembled.points[0][1],
         kind: 'problem',
-        label: '閉ループ始終点'
+        label: msg('閉ループ始終点')
       }];
-      planSummaryText = '閉ループのため変換停止';
-      planWarningText = '始点と終点が10m未満の閉ループは非対応。一部を消しゴムで切ってから再実行する。';
-      setStatus('計画にする: 閉ループのため停止。');
+      planSummaryText = msg('閉ループのため変換停止');
+      planWarningText = msg('始点と終点が10m未満の閉ループは非対応。一部を消しゴムで切ってから再実行する。');
+      setStatus(msg('計画にする: 閉ループのため停止。'));
       render();
       syncUi();
       return;
@@ -393,14 +398,14 @@
     const tw = getPlanApi();
     if (tw && connection.editBlock(tw, selectedSourceIds(planSelectedIds))) {
       planState = 'blocked_preview';
-      planWarningText = '送信済み編集の結果が不明、または同じ原画の追加が確認済みであるため、重複追加を禁止している。原画は保持されている。';
+      planWarningText = msg('送信済み編集の結果が不明、または同じ原画の追加が確認済みであるため、重複追加を禁止している。原画は保持されている。');
       setStatus(planWarningText); render(); syncUi(); return;
     }
     if (!tw) {
       planState = 'blocked_preview';
-      planSummaryText = '変換APIが利用できない';
-      planWarningText = '計画にする用のAPI（window.tw.client / 座標変換）が存在しないため変換できない。';
-      setStatus('計画にする用のAPIが利用できない。');
+      planSummaryText = msg('変換APIが利用できない');
+      planWarningText = msg('計画にする用のAPI（window.tw.client / 座標変換）が存在しないため変換できない。');
+      setStatus(msg('計画にする用のAPIが利用できない。'));
       render();
       syncUi();
       return;
@@ -417,8 +422,8 @@
     });
 
     planState = 'previewing';
-    planSummaryText = `${spec.label}: プレビュー計算中...`;
-    setStatus('計画線プレビューを計算中...');
+    planSummaryText = msg('{kind}: プレビュー計算中...', { kind: spec.label });
+    setStatus(msg('計画線プレビューを計算中...'));
     render();
     syncUi();
 
@@ -505,9 +510,9 @@
       planMarkers = [];
       planFingerprint = null;
       planContext = null;
-      planSummaryText = 'プレビュー取得に失敗';
-      planWarningText = err && err.message ? err.message : 'プレビュー取得に失敗した。';
-      setStatus('計画線プレビューに失敗した。');
+      planSummaryText = msg('プレビュー取得に失敗');
+      planWarningText = err && err.message ? err.message : msg('プレビュー取得に失敗した。');
+      setStatus(msg('計画線プレビューに失敗した。'));
       render();
       syncUi();
       return;
@@ -527,14 +532,14 @@
       if (!lastGeoAnswer || !lastGeoAnswer.ok || planPreviewPtsGeo.length < 2) {
         const issueText = lastGeoAnswer && lastGeoAnswer.issues && lastGeoAnswer.issues.length
           ? lastGeoAnswer.issues.map(x => (typeof x === 'string' ? x : JSON.stringify(x))).join(', ')
-          : '経路を生成できない';
+          : msg('経路を生成できない');
         planState = 'blocked_preview';
         planRouteAsk = null;
         planFingerprint = null;
         planContext = null;
-        planSummaryText = `${spec.label}: プレビュー不成立`;
-        planWarningText = `計画線を生成できないため確定不可（${issueText}）。`;
-        setStatus('計画線プレビュー不成立。設定や経路を見直して再プレビューすること。');
+        planSummaryText = msg('{kind}: プレビュー不成立', { kind: spec.label });
+        planWarningText = msg('計画線を生成できないため確定不可（{issue}）。', { issue: issueText });
+        setStatus(msg('計画線プレビュー不成立。設定や経路を見直して再プレビューすること。'));
         render();
         syncUi();
         return;
@@ -543,7 +548,7 @@
       const lastMarksInfo = planMod.inspectPreviewMarks(lastGeoAnswer.marksGeo, activeConfig.ramp);
       const lenM = Math.round(lastGeoAnswer.lengthM > 0 ? lastGeoAnswer.lengthM : assembled.totalLengthM);
       const maxErrM = lastErrorInfo ? lastErrorInfo.maxErrorM : Infinity;
-      const errText = Number.isFinite(maxErrM) ? ` / 原画との最大ずれ ${maxErrM.toFixed(1)}m（参考）` : '';
+      const errText = Number.isFinite(maxErrM) ? msg(' / 原画との最大ずれ {error}m（参考）', { error: maxErrM.toFixed(1) }) : '';
 
       planState = 'blocked_preview';
       planRouteAsk = null;
@@ -553,11 +558,11 @@
         lng: m.lng,
         lat: m.lat,
         kind: 'problem',
-        label: '平面交差フォールバック'
+        label: msg('平面交差フォールバック')
       }));
-      planSummaryText = `${spec.label} / 長さ ${lenM}m${errText}`;
-      planWarningText = `立体交差が成立せず平面交差（${lastMarksInfo.count}箇所）へフォールバックしたため確定を停止した。立体交差をOFFにするか条件を見直して再プレビューすること。`;
-      setStatus('立体交差不成立のため確定を停止した。');
+      planSummaryText = msg('{kind} / 長さ {length}m{deviation}', { kind: spec.label, length: lenM, deviation: errText });
+      planWarningText = msg('立体交差が成立せず平面交差（{count}箇所）へフォールバックしたため確定を停止した。立体交差をOFFにするか条件を見直して再プレビューすること。', { count: lastMarksInfo.count });
+      setStatus(msg('立体交差不成立のため確定を停止した。'));
       render();
       syncUi();
       return;
@@ -584,16 +589,16 @@
       lng: m.lng,
       lat: m.lat,
       kind: 'crossing',
-      label: '平面交差'
+      label: msg('平面交差')
     }));
-    const trackText = activeConfig.single ? '単線' : '複線';
-    const costText = Number.isFinite(chosenGeo.cost) ? ` / 費用 ${Math.round(chosenGeo.cost)}` : '';
-    const joinText = assembled.joinAdjustments.length ? ` / 継ぎ目 ${assembled.joinAdjustments.length}箇所を調整` : '';
-    planSummaryText = `${spec.label} (${trackText} / 設計${activeConfig.design}km/h) / 長さ ${lenM}m / 原画との最大ずれ ${maxErrM.toFixed(1)}m（参考）${costText}${joinText}\n必要なら追加後に計画線の形状を調整できる。`;
+    const trackText = activeConfig.single ? msg('単線') : msg('複線');
+    const costText = Number.isFinite(chosenGeo.cost) ? msg(' / 費用 {cost}', { cost: Math.round(chosenGeo.cost) }) : '';
+    const joinText = assembled.joinAdjustments.length ? msg(' / 継ぎ目 {count}箇所を調整', { count: assembled.joinAdjustments.length }) : '';
+    planSummaryText = [msg('{kind} ({track} / 設計{speed}km/h) / 長さ {length}m / 原画との最大ずれ {error}m（参考）{cost}{joins}', { kind: spec.label, track: trackText, speed: activeConfig.design, length: lenM, error: maxErrM.toFixed(1), cost: costText, joins: joinText }), '\n', msg('必要なら追加後に計画線の形状を調整できる。')];
     planWarningText = chosenMarks.count > 0
-      ? `注意: 平面交差が ${chosenMarks.count} 箇所含まれる（立体交差OFF）。`
+      ? msg('注意: 平面交差が {count} 箇所含まれる（立体交差OFF）。', { count: chosenMarks.count })
       : '';
-    setStatus('プレビュー完了。「計画線を追加」で確定し、ツールを解除すると通常操作で形状を調整できる。');
+    setStatus(msg('プレビュー完了。「計画線を追加」で確定し、ツールを解除すると通常操作で形状を調整できる。'));
     render();
     syncUi();
   }
@@ -606,7 +611,7 @@
   async function commitPlanRoute() {
     if (planState !== 'ready_to_commit' || !planRouteAsk) return false;
     if (!ensureModMarked()) {
-      planWarningText = 'MOD登録が確認できないため計画線を追加できない。';
+      planWarningText = msg('MOD登録が確認できないため計画線を追加できない。');
       syncUi();
       return false;
     }
@@ -616,7 +621,7 @@
       planRouteAsk = null;
       planFingerprint = null;
       planContext = null;
-      planWarningText = '計画線追加APIが利用できないため確定できない。原画は保持されている。';
+      planWarningText = msg('計画線追加APIが利用できないため確定できない。原画は保持されている。');
       render();
       syncUi();
       return false;
@@ -629,8 +634,8 @@
       planRouteAsk = null;
       planFingerprint = null;
       planContext = null;
-      planWarningText = 'プレビュー後にゲーム状態・原画・設定が変化したため確定を中止した。再プレビューを実行すること。';
-      setStatus('状態変化を検知したため確定を中止。再プレビューが必要。');
+      planWarningText = msg('プレビュー後にゲーム状態・原画・設定が変化したため確定を中止した。再プレビューを実行すること。');
+      setStatus(msg('状態変化を検知したため確定を中止。再プレビューが必要。'));
       render();
       syncUi();
       return false;
@@ -643,7 +648,7 @@
     planState = 'committing';
     planPreviewGen += 1;
     cancelActivePlanPreview();
-    setStatus('計画線を追加中...');
+    setStatus(msg('計画線を追加中...'));
     syncUi();
 
     const commitGeneration = planPreviewGen;
@@ -658,10 +663,10 @@
       planRouteAsk = null;
       planFingerprint = null;
       planContext = null;
-      planSummaryText = outcome.status === 'failure' ? '計画線追加が拒否された' : '計画線追加の結果不明';
+      planSummaryText = outcome.status === 'failure' ? msg('計画線追加が拒否された') : msg('計画線追加の結果不明');
       planWarningText = outcome.status === 'failure'
-        ? '計画線追加が明示的に拒否された。原画は保持されている。'
-        : '計画線追加の結果は不明である。原画は保持されている。通常操作へ戻れるが、結果不明の送信がある間は同じクライアントへの追加を禁止する。地図上の結果を確認すること。';
+        ? msg('計画線追加が明示的に拒否された。原画は保持されている。')
+        : msg('計画線追加の結果は不明である。原画は保持されている。通常操作へ戻れるが、結果不明の送信がある間は同じクライアントへの追加を禁止する。地図上の結果を確認すること。');
       setStatus(planWarningText);
       render(); syncUi(); return false;
     }
@@ -684,9 +689,9 @@
     planMarkers = [];
     planFingerprint = null;
     planContext = null;
-    planSummaryText = '計画線を追加した。次の線をクリックしてプレビュー可能。';
+    planSummaryText = msg('計画線を追加した。次の線をクリックしてプレビュー可能。');
     planWarningText = '';
-    setStatus('計画線を追加した。ツールを解除するとゲームのCtrl+Zで元に戻せる。');
+    setStatus(msg('計画線を追加した。ツールを解除するとゲームのCtrl+Zで元に戻せる。'));
     render();
     syncUi();
     return true;
@@ -840,9 +845,9 @@
       const hit = geom.pickStrokeAtScreenPoint(strokes, map, scr);
       previewPathIds = hit ? geom.findConnectedSameColourPath(strokes, hit.id) : [];
       if (previewPathIds.length > 0) {
-        setStatus(`まとめ消し: つながった同色の線 ${previewPathIds.length} 本を選択中。「消去を適用」で確定。`);
+        setStatus(msg('まとめ消し: つながった同色の線 {count} 本を選択中。「消去を適用」で確定。', { count: previewPathIds.length }));
       } else {
-        setStatus('まとめ消し: つながった同色の線が対象。対象となる線をクリック。');
+        setStatus(msg('まとめ消し: つながった同色の線が対象。対象となる線をクリック。'));
       }
       render();
       syncUi();
@@ -1075,13 +1080,13 @@
   }
 
   function statusForTool(t) {
-    if (t === 'freehand') return '左ドラッグで描画。右ドラッグで地図移動。';
-    if (t === 'polyline') return 'クリックで点を追加。Enter または確定で完成。';
-    if (t === 'curve') return 'クリックで通過点を追加。Enter または確定で曲線を完成。';
-    if (t === 'eraser') return '左ドラッグでなぞった部分を消去。右ドラッグで地図移動。';
-    if (t === 'same-colour') return 'まとめ消し: つながった同色の線が対象。線をクリックしてプレビューし適用。';
-    if (t === 'plan-convert') return '計画にする: つながった同色の線をクリックしてプレビューを確認後、計画線を追加。';
-    return '編集中。';
+    if (t === 'freehand') return msg('左ドラッグで描画。右ドラッグで地図移動。');
+    if (t === 'polyline') return msg('クリックで点を追加。Enter または確定で完成。');
+    if (t === 'curve') return msg('クリックで通過点を追加。Enter または確定で曲線を完成。');
+    if (t === 'eraser') return msg('左ドラッグでなぞった部分を消去。右ドラッグで地図移動。');
+    if (t === 'same-colour') return msg('まとめ消し: つながった同色の線が対象。線をクリックしてプレビューし適用。');
+    if (t === 'plan-convert') return msg('計画にする: つながった同色の線をクリックしてプレビューを確認後、計画線を追加。');
+    return msg('編集中。');
   }
 
   function onToolButtonClick(nextTool) {
@@ -1099,11 +1104,11 @@
     if (tool === nextTool) return;
     if (nextTool !== 'none' && !editing) {
       if (!connection.hasModApi()) {
-        setStatus('MOD登録APIがないためツールを使えない。');
+        setStatus(msg('MOD登録APIがないためツールを使えない。'));
         syncUi();
         return;
       }
-      if (!consentGranted && !confirm('このMODを使うとゲームのセーブにMOD使用が記録され、ランキング対象外になる可能性がある。実験用の別セーブを開いている場合のみ続行する。')) {
+      if (!consentGranted && !confirm(i18n.text(msg('このMODを使うとゲームのセーブにMOD使用が記録され、ランキング対象外になる可能性がある。実験用の別セーブを開いている場合のみ続行する。')))) {
         syncUi();
         return;
       }
@@ -1142,7 +1147,7 @@
     } else {
       unbindCaptureGuards();
       restoreMapHandlers();
-      setStatus('通常操作。ツールを選ぶと使え、同じツールをもう一度押すと解除。');
+      setStatus(msg('通常操作。ツールを選ぶと使え、同じツールをもう一度押すと解除。'));
     }
     render();
     syncUi();
@@ -1195,19 +1200,21 @@
     clearPathPreview();
     if (planState !== 'committing') clearPlanPreview({ dropRemote: true });
     if (!strokes.length) return;
-    if (!confirm('描画した線をすべて消す？')) return;
+    if (!confirm(i18n.text(msg('描画した線をすべて消す？')))) return;
     pushUndo(strokes.slice());
     strokes = [];
     render();
     syncUi();
   }
 
+  i18n.subscribe(() => syncUi());
+
   // Bind panel UI events
   function ensureModMarked() {
     if (!consentGranted) return false;
     const result = connection.markModded();
     if (result === 'ok') return true;
-    setStatus(result === 'missing' ? 'MOD登録APIがないため描画できない。' : 'MOD登録に失敗したため描画できない。');
+    setStatus(result === 'missing' ? msg('MOD登録APIがないため描画できない。') : msg('MOD登録に失敗したため描画できない。'));
     return false;
   }
 
@@ -1403,7 +1410,7 @@
     }
 
     ready = true;
-    setStatus('通常操作。ツールを選ぶと使え、同じツールをもう一度押すと解除。');
+    setStatus(msg('通常操作。ツールを選ぶと使え、同じツールをもう一度押すと解除。'));
     panel.setAvailable(true);
     panel.bindLayoutObservers(() => mapContainer);
     render(true);

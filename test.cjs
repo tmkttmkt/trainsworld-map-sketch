@@ -446,6 +446,7 @@ function setup(opts = {}) {
     Error
   };
   vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, 'i18n.js'), 'utf8'), ctx);
   vm.runInContext(geomSource, ctx);
   vm.runInContext(planSource, ctx);
   vm.runInContext(uiSource, ctx);
@@ -1772,10 +1773,12 @@ function attachMockTwPlanApi(t, opts = {}) {
   };
 }
 
-test('TW-000017 unit: manifest v4.0.0 load order and 4 track kinds RouteAsk contract', () => {
+test('TW-000017 unit: manifest v4.0.1 load order and 4 track kinds RouteAsk contract', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf8'));
-  assert.equal(manifest.version, '4.0.0');
+  assert.equal(manifest.version, '4.0.1');
   const scripts = manifest.content_scripts[0].js;
+  assert.ok(scripts.includes('i18n.js'));
+  assert.ok(scripts.indexOf('i18n.js') < scripts.indexOf('ui.js'));
   assert.ok(scripts.includes('plan.js'));
   assert.ok(scripts.indexOf('plan.js') < scripts.indexOf('sketch.js'));
 

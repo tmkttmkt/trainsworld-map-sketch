@@ -1,8 +1,8 @@
 # Trainsworld Map Sketch
 
-**v4.0 · 非公式の試用版 / Unofficial preview** · Chrome / Edge
+**v4.0.1 · 非公式の試用版 / Unofficial preview** · Chrome / Edge
 
-[Download ZIP / 配布ZIP](https://github.com/tmkttmkt/trainsworld-map-sketch/releases/download/v4.0/trainsworld-map-sketch-4.0.zip) · [Release notes / 更新内容](https://github.com/tmkttmkt/trainsworld-map-sketch/releases/tag/v4.0)
+[Download ZIP / 配布ZIP](https://github.com/tmkttmkt/trainsworld-map-sketch/releases/download/v4.0.1/trainsworld-map-sketch-4.0.1.zip) · [Release notes / 更新内容](https://github.com/tmkttmkt/trainsworld-map-sketch/releases/tag/v4.0.1)
 
 ## 日本語
 
@@ -18,6 +18,7 @@ Trainsworldの地図に線を手描きし、ゲーム内の未建設計画線へ
 
 ### 使い方
 
+- パネル上部の **日本語 / English** で言語を切り替えられる。初期言語はブラウザーの優先言語に合わせ、手動選択は同じブラウザー・サイトに保存する。切り替えても描画やプレビューは保持される。ブラウザーがサイトの保存領域を制限・消去した場合は設定が残らない。
 - **フリーハンド・折れ線・曲線**で描画。折れ線・曲線はクリックで点を置き、`Enter`で確定、`Backspace`で1点戻す。
 - 編集中も**右ドラッグで地図移動、ホイールでズーム**。同じツールを再クリック、または`Escape`で取消・解除する。
 - **消しゴム**で一部を消去、**まとめ消し**でつながった同色経路を選び「消去を適用」。**元に戻す**は最大50操作。
@@ -33,7 +34,7 @@ Trainsworldの地図に線を手描きし、ゲーム内の未建設計画線へ
 
 ## English
 
-Draw route sketches on the Trainsworld map and convert them into the game's unbuilt plans. This unofficial extension does not modify the game itself. **The extension UI is currently in Japanese.**
+Draw route sketches on the Trainsworld map and convert them into the game's unbuilt plans. This unofficial extension does not modify the game itself. The UI supports **Japanese and English**.
 
 ### Install or update
 
@@ -45,6 +46,7 @@ To update, replace the files in your existing installation folder, reload the ex
 
 ### Use
 
+- Choose **日本語 / English** at the top of the panel. The initial language follows your preferred browser language; a manual choice is saved for the same browser and site. Switching keeps drawings and previews. The preference may not persist if site storage is blocked or cleared.
 - Draw with **Freehand / Polyline / Curve** (フリーハンド / 折れ線 / 曲線). For polylines and curves, click to place points, press `Enter` to finish or `Backspace` to remove the last point.
 - **Right-drag to pan and scroll to zoom** while editing. Click the active tool again, or use `Escape`, to cancel or leave the tool.
 - Use **Eraser** (消しゴム) for partial removal, or **Group erase** (まとめ消し) to select a connected same-colour path and apply removal. **Undo** (元に戻す) supports up to 50 operations.
@@ -60,9 +62,9 @@ To update, replace the files in your existing installation folder, reload the ex
 
 ## 検証・開発 / Validation and development
 
-自動テスト73件に加え、公開ゲームと隔離した模擬ページで主要操作を確認。全交通種別・高さ・交差条件・大規模データを網羅した保証ではない。
+自動テスト78件に加え、公開ゲームと隔離した模擬ページで主要操作を確認。全交通種別・高さ・交差条件・大規模データを網羅した保証ではない。
 
-73 automated tests pass. Core flows have also been checked in the published game and an isolated mock page; transport types, heights, crossings and large networks are not exhaustively covered.
+78 automated tests pass. Core flows have also been checked in the published game and an isolated mock page; transport types, heights, crossings and large networks are not exhaustively covered.
 
 [技術情報・検証範囲 / Technical notes and test scope](docs/TECHNICAL.md)
 

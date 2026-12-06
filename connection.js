@@ -177,7 +177,7 @@
           } catch (err) {
             finish(reject, {
               code: 'error',
-              message: `プレビュー結果の座標変換に失敗した: ${err && err.message ? err.message : String(err)}`
+              message: { key: 'プレビュー結果の座標変換に失敗した: {error}', params: { error: err && err.message ? err.message : String(err) } }
             });
           }
         }
@@ -197,7 +197,7 @@
                 }
                 finish(reject, {
                   code: 'error',
-                  message: `プレビュー計算でエラーが発生した: ${err && err.message ? err.message : String(err)}`
+                  message: { key: 'プレビュー計算でエラーが発生した: {error}', params: { error: err && err.message ? err.message : String(err) } }
                 });
               }
             );
@@ -205,7 +205,7 @@
         } catch (err) {
           finish(reject, {
             code: 'error',
-            message: `プレビュー要求の送信に失敗した: ${err && err.message ? err.message : String(err)}`
+            message: { key: 'プレビュー要求の送信に失敗した: {error}', params: { error: err && err.message ? err.message : String(err) } }
           });
         }
       });

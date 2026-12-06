@@ -6,6 +6,7 @@ Manifestと模擬ページは次の順序で読み込む。 / The manifest and m
 
 | File | 責務 / Responsibility |
 | --- | --- |
+| i18n.js | 日英辞書・表示時の翻訳・言語設定 / Japanese-English catalog, deferred translation and language preference |
 | geometry.js | 描線・消去・経路判定 / Drawing, erasing and path geometry |
 | plan.js | 計画線候補・評価・座標変換・状態の指紋 / Plan approximation, evaluation, coordinates and state fingerprints |
 | ui.js | パネル・テーマ・配置・可視性 / Panel, theme, layout and visibility |
@@ -46,12 +47,12 @@ Rendering is batched with `requestAnimationFrame`. Committed SVG elements and pr
 ## 検証 / Validation
 
 ```sh
-node --test test.cjs frame-test.cjs
+node --test test.cjs frame-test.cjs i18n-test.cjs
 ```
 
-73件の単体・DOM/APIモック試験。入力・フォーカス・配置・折り畳み・原画保持・送信予約・応答期限・遅い応答・ゲーム交換・継ぎ目・描画集約を含む。120本×100点の試験では、100回のカーソル移動を1フレームへまとめ、静的な点の再投影0回と既存SVGの保持を検査する。時間ベンチマークではない。
+78件の単体・DOM/APIモック試験。入力・フォーカス・配置・折り畳み・原画保持・送信予約・応答期限・遅い応答・ゲーム交換・継ぎ目・描画集約を含む。120本×100点の試験では、100回のカーソル移動を1フレームへまとめ、静的な点の再投影0回と既存SVGの保持を検査する。時間ベンチマークではない。
 
-73 unit and DOM/API mock tests cover input, focus, layout, collapse, sketch retention, reservations, deadlines, late replies, game replacement, joins and rendering batches. A 120-stroke × 100-point test checks that 100 cursor moves are batched into one frame without reprojecting static points or replacing their SVG nodes. This is not a timing benchmark.
+78 unit and DOM/API mock tests cover input, focus, layout, collapse, sketch retention, reservations, deadlines, late replies, game replacement, joins and rendering batches. A 120-stroke × 100-point test checks that 100 cursor moves are batched into one frame without reprojecting static points or replacing their SVG nodes. This is not a timing benchmark.
 
 模擬ホストは `browser-fixture.html`、操作確認は `browser-check.js`。`python -m http.server 8766 --bind 127.0.0.1` で配信し、ホスト管理のPlaywrightから実行する。模擬ホストだけでShadow DOMとAPIをテスト用に差し替える。実ゲームの編集は行わない。
 
@@ -64,3 +65,13 @@ Earlier isolated runs against the published game checked polylines, Enter, nativ
 本体APIの読解根拠は [circularsquare/trainsworld](https://github.com/circularsquare/trainsworld/tree/fbcaa5a7b9bc770960931e5ce38811fa6782d3b7) の `app/src/main.ts` と `app/src/workers/` 内の `clockClient.ts`・`clockMain.ts`・`clock.worker.ts`・`clockMoney.ts`・`protocol.ts`。本体は変更していない。
 
 The API analysis refers to those files at the linked upstream revision. The extension does not modify them.
+
+## 言語切り替え / Language switching
+
+日本語の原文をメッセージIDとして英語辞書に対応付ける。可変の数値やエラーはパラメーターとして保持し、画面へ出す時点の言語で表示する。言語変更でパネルを作り直したり、描画・選択・送信予約を変更したりしない。言語設定だけをサイトのlocalStorageへ保存し、保存に失敗してもそのタブでは切り替えられる。ブラウザーの優先言語が日本語なら日本語、それ以外は英語を初期値とする。追加の拡張権限は不要。
+
+Japanese source messages act as IDs in an English catalog. Dynamic numbers and errors remain parameters until rendering, so existing results can change language immediately. Switching does not rebuild the panel or alter sketches, selection or submission reservations. Only the language preference is saved in the site's localStorage; switching still works in the current tab if storage is blocked. Japanese is the default for a Japanese preferred browser locale, and English otherwise. No additional extension permissions are required.
+
+v4.0.1の模擬ブラウザーでは、下書き・プレビュー・編集応答待ちの保持、日英の確認文とAPIエラー、結果不明の警告、重複送信なし、再読み込み後の設定保持、折り畳みを確認した。pageerrorは0件。単体試験では保存領域の拒否・無効な設定値・辞書の不足・パラメーター不一致も検査する。
+
+The v4.0.1 mock-browser check covers draft, preview and pending-edit retention, translated confirmation and API errors, unknown-result warnings, no duplicate submission, preference persistence after reload and collapse. No page errors occurred. Unit tests also cover blocked storage, invalid preferences, missing translations and placeholder mismatches.
